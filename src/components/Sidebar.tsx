@@ -147,6 +147,9 @@ export interface SidebarProps {
   isLoadingMesh: boolean;
   keyring: KeyringConfig;
   onKeyringChange: (next: KeyringConfig) => void;
+  onKeyringCommitImmediate: (next: KeyringConfig) => void;
+  onKeyringSliderStart: () => void;
+  onKeyringSliderCommit: () => void;
   tolerances: SwitchTolerances;
   activePresetName: string;
   onOpenToleranceModal: () => void;
@@ -184,6 +187,9 @@ export function Sidebar({
   isLoadingMesh,
   keyring,
   onKeyringChange,
+  onKeyringCommitImmediate,
+  onKeyringSliderStart,
+  onKeyringSliderCommit,
   tolerances,
   activePresetName,
   onOpenToleranceModal,
@@ -1215,7 +1221,7 @@ export function Sidebar({
               <input
                 type="checkbox"
                 checked={keyring.enabled}
-                onChange={(e) => onKeyringChange({ ...keyring, enabled: e.target.checked })}
+                onChange={(e) => onKeyringCommitImmediate({ ...keyring, enabled: e.target.checked })}
                 className="h-3.5 w-3.5 rounded accent-sky-400"
               />
               {keyring.enabled ? 'Activa' : 'Oculta'}
@@ -1229,7 +1235,7 @@ export function Sidebar({
                   <button
                     key={pos.id}
                     type="button"
-                    onClick={() => onKeyringChange({ ...keyring, position: pos.id })}
+                    onClick={() => onKeyringCommitImmediate({ ...keyring, position: pos.id })}
                     className={`rounded-md py-1 text-[9.5px] font-semibold transition-colors cursor-pointer ${
                       keyring.position === pos.id
                         ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/45'
@@ -1243,7 +1249,7 @@ export function Sidebar({
 
               {keyring.position === 'crown' && (
                 <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
-                  Colgada de la cabeza: sugiere aplicar una gota de pegamento (cianoacrilato) en la cruceta (+) para evitar que se suelte el cuerpo.
+                  Aro toroidal fundido en la coronilla. Sugerencia: aplica una gota de pegamento en la cruceta (+) al colgar de la cabeza.
                 </p>
               )}
 
@@ -1258,10 +1264,15 @@ export function Sidebar({
                   <input
                     type="range"
                     className="cf-slider"
-                    min={3.0}
+                    min={2.5}
                     max={7.5}
                     step={0.1}
                     value={keyring.innerDiameterMm}
+                    onPointerDown={onKeyringSliderStart}
+                    onTouchStart={onKeyringSliderStart}
+                    onPointerUp={onKeyringSliderCommit}
+                    onTouchEnd={onKeyringSliderCommit}
+                    onKeyUp={onKeyringSliderCommit}
                     onChange={(e) =>
                       onKeyringChange({
                         ...keyring,
@@ -1272,7 +1283,9 @@ export function Sidebar({
                 </div>
                 <div>
                   <div className="mb-1 flex justify-between text-[10px]">
-                    <span className="text-slate-400">Grosor pared</span>
+                    <span className="text-slate-400">
+                      {keyring.position === 'crown' ? 'Grosor tubo' : 'Grosor pared'}
+                    </span>
                     <span className="font-mono text-sky-300 tabular-nums">
                       {keyring.wallThicknessMm.toFixed(1)} mm
                     </span>
@@ -1284,10 +1297,142 @@ export function Sidebar({
                     max={4.0}
                     step={0.1}
                     value={keyring.wallThicknessMm}
+                    onPointerDown={onKeyringSliderStart}
+                    onTouchStart={onKeyringSliderStart}
+                    onPointerUp={onKeyringSliderCommit}
+                    onTouchEnd={onKeyringSliderCommit}
+                    onKeyUp={onKeyringSliderCommit}
                     onChange={(e) =>
                       onKeyringChange({
                         ...keyring,
                         wallThicknessMm: parseFloat(e.target.value),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              {/* Ajuste fino de posición y orientación del aro (GPU 60 FPS) */}
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-medium text-slate-300">
+                    Ajuste manual del aro
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onKeyringCommitImmediate({
+                          ...keyring,
+                          rotateZDeg: Math.round(keyring.rotateZDeg) % 180 === 0 ? 90 : 0,
+                        })
+                      }
+                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-400/40 hover:bg-sky-500/15 cursor-pointer"
+                      title="Alternar orientación del aro (frente 0° / perfil 90°)"
+                    >
+                      {Math.round(keyring.rotateZDeg) % 180 === 0 ? '0° Frente' : '90° Perfil'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onKeyringCommitImmediate({
+                          ...keyring,
+                          offsetXMm: 0,
+                          offsetYMm: 0,
+                          offsetZMm: 0,
+                          rotateZDeg: 0,
+                        })
+                      }
+                      className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 ring-1 ring-slate-700 hover:text-sky-300 cursor-pointer"
+                    >
+                      Centrar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="mb-0.5 flex justify-between text-[10px]">
+                      <span className="text-slate-400">Offset X</span>
+                      <span className="font-mono text-sky-300 tabular-nums">
+                        {keyring.offsetXMm >= 0 ? '+' : ''}
+                        {keyring.offsetXMm.toFixed(1)} mm
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider"
+                      min={-20}
+                      max={20}
+                      step={0.5}
+                      value={keyring.offsetXMm}
+                      onPointerDown={onKeyringSliderStart}
+                      onTouchStart={onKeyringSliderStart}
+                      onPointerUp={onKeyringSliderCommit}
+                      onTouchEnd={onKeyringSliderCommit}
+                      onKeyUp={onKeyringSliderCommit}
+                      onChange={(e) =>
+                        onKeyringChange({
+                          ...keyring,
+                          offsetXMm: parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-0.5 flex justify-between text-[10px]">
+                      <span className="text-slate-400">Offset Y</span>
+                      <span className="font-mono text-sky-300 tabular-nums">
+                        {keyring.offsetYMm >= 0 ? '+' : ''}
+                        {keyring.offsetYMm.toFixed(1)} mm
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider"
+                      min={-20}
+                      max={20}
+                      step={0.5}
+                      value={keyring.offsetYMm}
+                      onPointerDown={onKeyringSliderStart}
+                      onTouchStart={onKeyringSliderStart}
+                      onPointerUp={onKeyringSliderCommit}
+                      onTouchEnd={onKeyringSliderCommit}
+                      onKeyUp={onKeyringSliderCommit}
+                      onChange={(e) =>
+                        onKeyringChange({
+                          ...keyring,
+                          offsetYMm: parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-0.5 flex justify-between text-[10px]">
+                    <span className="text-slate-400">Altura Z (hundir / subir)</span>
+                    <span className="font-mono text-amber-300 tabular-nums">
+                      {keyring.offsetZMm >= 0 ? '+' : ''}
+                      {keyring.offsetZMm.toFixed(1)} mm
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="cf-slider cf-slider-amber"
+                    min={-15}
+                    max={10}
+                    step={0.5}
+                    value={keyring.offsetZMm}
+                    onPointerDown={onKeyringSliderStart}
+                    onTouchStart={onKeyringSliderStart}
+                    onPointerUp={onKeyringSliderCommit}
+                    onTouchEnd={onKeyringSliderCommit}
+                    onKeyUp={onKeyringSliderCommit}
+                    onChange={(e) =>
+                      onKeyringChange({
+                        ...keyring,
+                        offsetZMm: parseFloat(e.target.value),
                       })
                     }
                   />

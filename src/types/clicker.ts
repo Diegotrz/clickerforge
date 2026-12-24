@@ -63,13 +63,21 @@ export interface KeyringConfig {
   position: KeyringPosition;
   innerDiameterMm: number;
   wallThicknessMm: number;
+  offsetXMm: number;
+  offsetYMm: number;
+  offsetZMm: number;
+  rotateZDeg: number;
 }
 
 export const DEFAULT_KEYRING: KeyringConfig = {
   enabled: true,
   position: 'top',
-  innerDiameterMm: 4.5,
+  innerDiameterMm: 3.8,
   wallThicknessMm: 2.4,
+  offsetXMm: 0,
+  offsetYMm: 0,
+  offsetZMm: 0,
+  rotateZDeg: 0,
 };
 
 export type ClickerMode = 'template' | 'image25d' | 'mesh3d';

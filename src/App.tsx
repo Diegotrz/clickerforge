@@ -155,6 +155,8 @@ export function App() {
   const [committedMeshConfig, setCommittedMeshConfig] = useState<Mesh3DConfig>(INITIAL_MESH_CONFIG);
   const [isMeshDragging, setIsMeshDragging] = useState(false);
   const [keyring, setKeyring] = useState<KeyringConfig>(DEFAULT_KEYRING);
+  const [committedKeyring, setCommittedKeyring] = useState<KeyringConfig>(DEFAULT_KEYRING);
+  const [isKeyringDragging, setIsKeyringDragging] = useState(false);
 
   const [presets, setPresets] = useState<TolerancePreset[]>(() => loadTolerancePresets());
   const [activePresetId, setActivePresetId] = useState<string>(DEFAULT_TOLERANCE_PRESET.id);
@@ -196,12 +198,15 @@ export function App() {
   const workerClientRef = useRef<CsgWorkerClient | null>(null);
   const pendingColorMetaRef = useRef<BuiltColorMeta | null>(null);
   const meshCommitTimerRef = useRef<number | null>(null);
+  const keyringCommitTimerRef = useRef<number | null>(null);
   const meshConfigRef = useRef<Mesh3DConfig>(meshConfig);
+  const keyringRef = useRef<KeyringConfig>(keyring);
   const sourceMeshRef = useRef<THREE.BufferGeometry | null>(sourceMesh);
   const imagePreviewRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const meshCounterRef = useRef<number>(1);
   meshConfigRef.current = meshConfig;
+  keyringRef.current = keyring;
 
   const liveColorMetaRef = useRef<BuiltColorMeta>({
     mode,
@@ -262,6 +267,7 @@ export function App() {
         imagePreviewRef.current = null;
       }
       if (meshCommitTimerRef.current) window.clearTimeout(meshCommitTimerRef.current);
+      if (keyringCommitTimerRef.current) window.clearTimeout(keyringCommitTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
@@ -345,6 +351,25 @@ export function App() {
     };
   }, [mode, isMeshDragging, hasPendingMeshCommit, sourceMesh, meshConfig, meshTransformSummary]);
 
+  const hasPendingKeyringCommit =
+    keyring.enabled !== committedKeyring.enabled ||
+    keyring.position !== committedKeyring.position ||
+    keyring.innerDiameterMm !== committedKeyring.innerDiameterMm ||
+    keyring.wallThicknessMm !== committedKeyring.wallThicknessMm ||
+    keyring.offsetXMm !== committedKeyring.offsetXMm ||
+    keyring.offsetYMm !== committedKeyring.offsetYMm ||
+    keyring.offsetZMm !== committedKeyring.offsetZMm ||
+    keyring.rotateZDeg !== committedKeyring.rotateZDeg;
+
+  const keyringLivePreview = useMemo(
+    () => ({
+      active: isKeyringDragging || hasPendingKeyringCommit,
+      keyring,
+      committedKeyring,
+    }),
+    [isKeyringDragging, hasPendingKeyringCommit, keyring, committedKeyring]
+  );
+
   // Reconstrucción CSG en Web Worker (sin depender de colores ni infillFactor)
   useEffect(() => {
     const client = workerClientRef.current;
@@ -363,7 +388,7 @@ export function App() {
         client.submit({
           mode: 'template',
           tolerances,
-          keyring,
+          keyring: committedKeyring,
           infillFactor: liveInfillRef.current,
           templateConfig: {
             templateId: templateConfig.templateId,
@@ -381,7 +406,7 @@ export function App() {
         client.submit({
           mode: 'image25d',
           tolerances,
-          keyring,
+          keyring: committedKeyring,
           infillFactor: liveInfillRef.current,
           heightGrid,
           imageConfig: {
@@ -400,7 +425,7 @@ export function App() {
         client.submit({
           mode: 'mesh3d',
           tolerances,
-          keyring,
+          keyring: committedKeyring,
           infillFactor: liveInfillRef.current,
           meshKey,
           sourceGeometry: sourceMesh,
@@ -448,9 +473,9 @@ export function App() {
     committedMeshConfig.switchOffsetYMm,
     committedMeshConfig.addReinforcementPedestal,
     committedMeshConfig.yUpToZUp,
-    // Mechanical tolerances & keyring
+    // Mechanical tolerances & committed keyring
     tolerances,
-    keyring,
+    committedKeyring,
   ]);
 
   // Overlay instantáneo de colores e infill sobre la geometría en memoria (<0.1 ms, cero CSG)
@@ -638,6 +663,43 @@ export function App() {
     }
     setIsMeshDragging(false);
     setCommittedMeshConfig(meshConfigRef.current);
+  }, []);
+
+  // Handlers de argolla: preview instantáneo GPU 60 FPS + commit CSG al soltar o tras 350 ms
+  const handleKeyringChange = useCallback((next: KeyringConfig) => {
+    setKeyring(next);
+    if (keyringCommitTimerRef.current) window.clearTimeout(keyringCommitTimerRef.current);
+    keyringCommitTimerRef.current = window.setTimeout(() => {
+      setIsKeyringDragging(false);
+      setCommittedKeyring(keyringRef.current);
+    }, 350);
+  }, []);
+
+  const handleKeyringCommitImmediate = useCallback((next: KeyringConfig) => {
+    if (keyringCommitTimerRef.current) {
+      window.clearTimeout(keyringCommitTimerRef.current);
+      keyringCommitTimerRef.current = null;
+    }
+    setIsKeyringDragging(false);
+    setKeyring(next);
+    setCommittedKeyring(next);
+  }, []);
+
+  const handleKeyringSliderStart = useCallback(() => {
+    if (keyringCommitTimerRef.current) {
+      window.clearTimeout(keyringCommitTimerRef.current);
+      keyringCommitTimerRef.current = null;
+    }
+    setIsKeyringDragging(true);
+  }, []);
+
+  const handleKeyringSliderCommit = useCallback(() => {
+    if (keyringCommitTimerRef.current) {
+      window.clearTimeout(keyringCommitTimerRef.current);
+      keyringCommitTimerRef.current = null;
+    }
+    setIsKeyringDragging(false);
+    setCommittedKeyring(keyringRef.current);
   }, []);
 
   const handleUploadMeshFile = useCallback(
@@ -913,7 +975,10 @@ export function App() {
               onUseSampleMesh={handleUseSampleMesh}
               isLoadingMesh={isLoadingMesh}
               keyring={keyring}
-              onKeyringChange={setKeyring}
+              onKeyringChange={handleKeyringChange}
+              onKeyringCommitImmediate={handleKeyringCommitImmediate}
+              onKeyringSliderStart={handleKeyringSliderStart}
+              onKeyringSliderCommit={handleKeyringSliderCommit}
               tolerances={tolerances}
               activePresetName={activePresetName}
               onOpenToleranceModal={() => setToleranceModalOpen(true)}
@@ -933,6 +998,7 @@ export function App() {
             buildingLabel={mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo…'}
             baseColorHex={activeBaseColorHex}
             meshLivePreview={meshLivePreview}
+            keyringLivePreview={keyringLivePreview}
             assemblyConfig={
               mode === 'mesh3d' && meshConfig.convertMode === 'split'
                 ? {

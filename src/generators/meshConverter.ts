@@ -603,8 +603,16 @@ export function convertExternalMeshToClicker(
       }
     }
 
-    capGeometry = buildMxSolidCapFromOuterSolid(upperSolid, tolerances, keyring);
+    capGeometry = buildMxSolidCapFromOuterSolid(upperSolid, tolerances);
     upperSolid.dispose();
+
+    // Limpiar islas flotantes de la figura antes de unir la argolla en la coronilla
+    const cleanedCapPreRing = removeFloatingIslands(capGeometry);
+    if (cleanedCapPreRing !== capGeometry) {
+      capGeometry.dispose();
+      capGeometry = cleanedCapPreRing;
+    }
+    capGeometry = attachCrownKeyringIfNeeded(capGeometry, keyring);
 
     capGeometry.computeBoundingBox();
     const totalCapH = capGeometry.boundingBox ? capGeometry.boundingBox.max.z : capBaseHeightMm;
@@ -660,7 +668,11 @@ export function convertExternalMeshToClicker(
     const mergedCap = mergeGeometriesClean([capBody, working]);
     capBody.dispose();
     working.dispose();
-    capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring);
+    const cleanedCapPreRing = removeFloatingIslands(mergedCap);
+    if (cleanedCapPreRing !== mergedCap) {
+      mergedCap.dispose();
+    }
+    capGeometry = attachCrownKeyringIfNeeded(cleanedCapPreRing, keyring);
 
     bandSpecs = [
       { label: 'Base de Tapa', colorHex: config.baseColorHex, heightMm: capBaseHeightMm },
@@ -668,16 +680,11 @@ export function convertExternalMeshToClicker(
     ];
   }
 
-  // Limpieza automática de fragmentos o púas flotantes en ambas piezas finales
+  // Limpieza automática de fragmentos o púas flotantes en la base (la tapa ya se limpió antes de la argolla)
   const cleanedBase = removeFloatingIslands(baseGeometry);
   if (cleanedBase !== baseGeometry) {
     baseGeometry.dispose();
     baseGeometry = cleanedBase;
-  }
-  const cleanedCap = removeFloatingIslands(capGeometry);
-  if (cleanedCap !== capGeometry) {
-    capGeometry.dispose();
-    capGeometry = cleanedCap;
   }
 
   const baseCheck = validateGeometry(baseGeometry);

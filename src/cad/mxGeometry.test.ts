@@ -25,6 +25,8 @@ import {
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
   buildMxSolidCapFromOuterSolid,
+  computeCrownKeyringTransform,
+  createCrownKeyringGeometry,
   createKeyringGeometry,
   createMxHiddenSocketCutoutGeometry,
   createMxSocketCutoutGeometry,
@@ -34,6 +36,7 @@ import {
   getBaseHeightMm,
   getCapBaseHeightMm,
   getHiddenBaseHeightMm,
+  sampleSurfaceZAtXY,
 } from './mxGeometry';
 import {
   estimatePrintMetrics,
@@ -189,6 +192,75 @@ describe('mxGeometry', () => {
     outerSolid.dispose();
     solidCap.dispose();
     withCrown.dispose();
+  });
+
+  it('sampleSurfaceZAtXY ignora orejas altas y createCrownKeyringGeometry genera aro toroidal con offsets X/Y/Z y rotación 90°', () => {
+    // Cabeza central de radio 9 mm centrada en Z=9 (altura real en (0,0) = 18 mm)
+    // + 2 orejas altas en x = ±7 llegando a Z = 27 mm
+    const head = new THREE.SphereGeometry(9, 24, 18);
+    head.translate(0, 0, 9);
+    const earL = new THREE.SphereGeometry(3.2, 16, 12);
+    earL.translate(-7, 0, 23.8);
+    const earR = new THREE.SphereGeometry(3.2, 16, 12);
+    earR.translate(7, 0, 23.8);
+
+    const headWithEars = mergeGeometriesClean([head, earL, earR]);
+    head.dispose();
+    earL.dispose();
+    earR.dispose();
+
+    const surfaceZCenter = sampleSurfaceZAtXY(headWithEars, 0, 0);
+    expect(surfaceZCenter).toBeCloseTo(18.0, 0);
+    expect(surfaceZCenter).toBeLessThan(21.0); // No se eleva a la punta de las orejas (27 mm)
+
+    const crownBase = {
+      ...DEFAULT_KEYRING,
+      enabled: true,
+      position: 'crown' as const,
+      innerDiameterMm: 3.8,
+      wallThicknessMm: 2.4,
+      offsetXMm: 0,
+      offsetYMm: 0,
+      offsetZMm: 0,
+      rotateZDeg: 0,
+    };
+
+    const basePose = computeCrownKeyringTransform(crownBase, headWithEars)!;
+    expect(basePose.surfaceZ).toBeCloseTo(18.0, 0);
+    // Centro del aro hundido ~38% de su radio exterior dentro de la cabeza (no flotando arriba)
+    expect(basePose.position[2] - basePose.outerRadius).toBeLessThan(basePose.surfaceZ);
+
+    const torus0 = createCrownKeyringGeometry(crownBase, headWithEars)!;
+    const b0 = getBounds(torus0);
+    expect(validateGeometry(torus0).valid).toBe(true);
+    // A 0° (vertical en plano XZ), extensión X > extensión Y
+    expect(b0.size.x).toBeGreaterThan(b0.size.y * 2);
+
+    // Con offsets manuales X/Y/Z y rotación 90° (perfil en plano YZ)
+    const crownMoved = {
+      ...crownBase,
+      offsetXMm: 3.0,
+      offsetYMm: -2.0,
+      offsetZMm: -1.5,
+      rotateZDeg: 90,
+    };
+    const poseMoved = computeCrownKeyringTransform(crownMoved, headWithEars)!;
+    const torus90 = createCrownKeyringGeometry(crownMoved, headWithEars)!;
+    const b90 = getBounds(torus90);
+    const centerMoved = new THREE.Vector3();
+    torus90.boundingBox!.getCenter(centerMoved);
+
+    expect(poseMoved.position[0] - basePose.position[0]).toBeCloseTo(3.0, 2);
+    expect(poseMoved.position[1] - basePose.position[1]).toBeCloseTo(-2.0, 2);
+    expect(centerMoved.x).toBeCloseTo(poseMoved.position[0], 2);
+    expect(centerMoved.y).toBeCloseTo(poseMoved.position[1], 2);
+    expect(centerMoved.z).toBeCloseTo(poseMoved.position[2], 2);
+    // A 90° (perfil), extensión Y > extensión X
+    expect(b90.size.y).toBeGreaterThan(b90.size.x * 2);
+
+    headWithEars.dispose();
+    torus0.dispose();
+    torus90.dispose();
   });
 
   it('genera base MX válida apoyada en Z=0 con socket recortado y argolla', () => {

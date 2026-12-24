@@ -16,6 +16,7 @@ import {
 import type {
   ClickerBuildResult,
   ColorLayerSpec,
+  KeyringConfig,
   Mesh3DConfig,
   MeshSwitchStyle,
   MeshTransformSummary,
@@ -26,6 +27,7 @@ import { buildMeshOrientationMatrix } from '../generators/meshConverter';
 import {
   HIDDEN_BASE_FLOOR_MM,
   HIDDEN_SWITCH_POCKET_DEPTH_MM,
+  computeCrownKeyringTransform,
   getBaseHeightMm,
   getHiddenBaseHeightMm,
 } from '../cad/mxGeometry';
@@ -48,6 +50,12 @@ export interface ViewportAssemblyConfig {
   clickGapMm: number;
 }
 
+export interface KeyringLivePreviewState {
+  active: boolean;
+  keyring: KeyringConfig;
+  committedKeyring: KeyringConfig;
+}
+
 export interface Viewport3DProps {
   buildResult: ClickerBuildResult | null;
   tolerances: SwitchTolerances;
@@ -58,6 +66,7 @@ export interface Viewport3DProps {
   baseColorHex?: string;
   meshLivePreview?: MeshLivePreviewState | null;
   assemblyConfig?: ViewportAssemblyConfig | null;
+  keyringLivePreview?: KeyringLivePreviewState | null;
 }
 
 interface DimensionsMm {
@@ -317,6 +326,7 @@ interface SceneContentProps {
   baseColorHex: string;
   meshLivePreview?: MeshLivePreviewState | null;
   assemblyConfig?: ViewportAssemblyConfig | null;
+  keyringLivePreview?: KeyringLivePreviewState | null;
   explodedRatio: number;
   sectionOffsetMm: number;
   pressTriggerCount: number;
@@ -325,6 +335,105 @@ interface SceneContentProps {
   onCapClick: () => void;
   playDownstroke: (enabled: boolean) => void;
   playUpstroke: (enabled: boolean) => void;
+}
+
+function KeyringGhostOverlay({
+  keyringPreview,
+  capGeometry,
+  baseMetrics,
+  basePos,
+  capPos,
+}: {
+  keyringPreview: KeyringLivePreviewState;
+  capGeometry: THREE.BufferGeometry | null;
+  baseMetrics: { dims: DimensionsMm; center: THREE.Vector3; minZ: number; maxZ: number } | null;
+  basePos: [number, number, number];
+  capPos: [number, number, number];
+}) {
+  const { keyring, committedKeyring } = keyringPreview;
+  if (!keyring.enabled) return null;
+
+  const tubeRadius = Math.max(0.7, keyring.wallThicknessMm / 2);
+  const innerRadius = Math.max(1.0, keyring.innerDiameterMm / 2);
+  const majorRadius = innerRadius + tubeRadius;
+  const outerRadius = majorRadius + tubeRadius;
+
+  if (keyring.position === 'crown' && capGeometry) {
+    const pose = computeCrownKeyringTransform(keyring, capGeometry);
+    if (!pose) return null;
+
+    // Si la geometría actual ya tiene un aro crown fusionado, restamos la altura de ese aro previo
+    // para mantener la vista previa anclada a la superficie real de la cabeza al arrastrar Z.
+    let adjustZ = 0;
+    if (committedKeyring.enabled && committedKeyring.position === 'crown') {
+      const oldTube = Math.max(0.7, committedKeyring.wallThicknessMm / 2);
+      const oldInner = Math.max(1.0, committedKeyring.innerDiameterMm / 2);
+      const oldOuter = oldInner + oldTube * 2;
+      const oldCenterToTop = oldOuter * 1.62 + (committedKeyring.offsetZMm || 0);
+      if (Math.hypot(keyring.offsetXMm - committedKeyring.offsetXMm, keyring.offsetYMm - committedKeyring.offsetYMm) < oldOuter) {
+        adjustZ = -Math.max(0, oldCenterToTop);
+      }
+    }
+
+    return (
+      <mesh
+        position={[
+          capPos[0] + pose.position[0],
+          capPos[1] + pose.position[1],
+          capPos[2] + pose.position[2] + adjustZ,
+        ]}
+        rotation={[Math.PI / 2, 0, pose.rotateZRad]}
+      >
+        <torusGeometry args={[pose.majorRadius, pose.tubeRadius, 16, 32]} />
+        <meshStandardMaterial
+          color="#fbbf24"
+          emissive="#f59e0b"
+          emissiveIntensity={0.45}
+          transparent
+          opacity={0.78}
+          depthWrite={false}
+        />
+      </mesh>
+    );
+  }
+
+  // Vista previa fantasma lateral (top / left / right / corner)
+  const hx = (baseMetrics?.dims.x ?? 24) / 2;
+  const hy = (baseMetrics?.dims.y ?? 24) / 2;
+  const height = Math.min(Math.max(2.0, baseMetrics?.dims.z ?? 12.6), 6.4);
+  let lx = 0;
+  let ly = 0;
+  if (keyring.position === 'top') {
+    ly = hy + innerRadius + 0.5;
+  } else if (keyring.position === 'left') {
+    lx = -hx - innerRadius - 0.5;
+  } else if (keyring.position === 'right') {
+    lx = hx + innerRadius + 0.5;
+  } else {
+    lx = hx * 0.88 + (innerRadius + 0.5) * 0.707;
+    ly = hy * 0.88 + (innerRadius + 0.5) * 0.707;
+  }
+
+  return (
+    <mesh
+      position={[
+        basePos[0] + lx + (keyring.offsetXMm || 0),
+        basePos[1] + ly + (keyring.offsetYMm || 0),
+        basePos[2] + height / 2 + Math.max(0, keyring.offsetZMm || 0),
+      ]}
+      rotation={[0, 0, THREE.MathUtils.degToRad(keyring.rotateZDeg || 0)]}
+    >
+      <torusGeometry args={[majorRadius, tubeRadius, 14, 28]} />
+      <meshStandardMaterial
+        color="#fbbf24"
+        emissive="#f59e0b"
+        emissiveIntensity={0.45}
+        transparent
+        opacity={0.72}
+        depthWrite={false}
+      />
+    </mesh>
+  );
 }
 
 function MeshLivePreviewLayer({
@@ -461,6 +570,7 @@ function SceneContent({
   baseColorHex,
   meshLivePreview,
   assemblyConfig,
+  keyringLivePreview,
   explodedRatio,
   sectionOffsetMm,
   pressTriggerCount,
@@ -886,6 +996,17 @@ function SceneContent({
                 name="clicker-cap"
               />
             )}
+
+            {/* Live GPU preview ghost ring when dragging keyring sliders */}
+            {keyringLivePreview?.active && (
+              <KeyringGhostOverlay
+                keyringPreview={keyringLivePreview}
+                capGeometry={buildResult?.capGeometry ?? null}
+                baseMetrics={baseMetrics}
+                basePos={basePos}
+                capPos={capPos}
+              />
+            )}
           </>
         )}
 
@@ -965,6 +1086,7 @@ export function Viewport3D({
   baseColorHex = '#334155',
   meshLivePreview = null,
   assemblyConfig = null,
+  keyringLivePreview = null,
 }: Viewport3DProps) {
   const [explodedPercent, setExplodedPercent] = useState(65);
   const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
@@ -1024,6 +1146,7 @@ export function Viewport3D({
           baseColorHex={baseColorHex}
           meshLivePreview={meshLivePreview}
           assemblyConfig={assemblyConfig}
+          keyringLivePreview={keyringLivePreview}
           explodedRatio={explodedPercent / 100}
           sectionOffsetMm={sectionOffsetMm}
           pressTriggerCount={pressTriggerCount}
