@@ -67,6 +67,10 @@ export interface Viewport3DProps {
   meshLivePreview?: MeshLivePreviewState | null;
   assemblyConfig?: ViewportAssemblyConfig | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
+  hideTopToolbar?: boolean;
+  soundEnabled?: boolean;
+  onSoundEnabledChange?: (enabled: boolean) => void;
+  resetCameraSignal?: number;
 }
 
 interface DimensionsMm {
@@ -469,7 +473,7 @@ function MeshLivePreviewLayer({
 
   const previewMaterial = useMemo(() => {
     return new THREE.MeshStandardMaterial({
-      color: config.capColorHex || '#38bdf8',
+      color: config.capColorHex || '#e4e4e7',
       roughness: 0.45,
       metalness: 0.08,
       transparent: true,
@@ -526,9 +530,9 @@ function MeshLivePreviewLayer({
           <mesh>
             <planeGeometry args={[planeSpan, planeSpan]} />
             <meshBasicMaterial
-              color="#38bdf8"
+              color="#FF5C28"
               transparent
-              opacity={0.22}
+              opacity={0.14}
               side={THREE.DoubleSide}
               depthWrite={false}
             />
@@ -536,9 +540,9 @@ function MeshLivePreviewLayer({
           <mesh>
             <ringGeometry args={[Math.min(planeSpan * 0.48, 42), Math.min(planeSpan * 0.5, 43.2), 48]} />
             <meshBasicMaterial
-              color="#fbbf24"
+              color="#FF5C28"
               transparent
-              opacity={0.85}
+              opacity={0.78}
               side={THREE.DoubleSide}
               depthWrite={false}
             />
@@ -557,7 +561,7 @@ function MeshLivePreviewLayer({
         geometry={wireframeEdgesGeo}
         position={[0, 0, cutPlaneZ - guideHeightMm / 2]}
       >
-        <lineBasicMaterial color="#fbbf24" transparent opacity={0.75} depthTest={false} />
+        <lineBasicMaterial color="#fbbf24" transparent opacity={0.72} depthTest={false} />
       </lineSegments>
     </group>
   );
@@ -784,11 +788,11 @@ function SceneContent({
 
   const guideLineMat = useMemo(() => {
     return new THREE.LineDashedMaterial({
-      color: '#38bdf8',
+      color: '#FF5C28',
       dashSize: 1.6,
       gapSize: 1.6,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.48,
     });
   }, []);
 
@@ -822,12 +826,13 @@ function SceneContent({
       : 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm);
 
   // Switch mounting height & cap resting height:
-  // - hidden: switch sunk 6.6 mm inside the base pocket; cap rests at `baseHeight + clickGapMm`
-  //           so pressing 4.0 mm closes nearly flush against the body!
+  // - hidden: switch plate sits 2.6 mm below cutZ (housing top = cutZ + 4.0, '+' stem tip = cutZ + 8.0).
+  //           Cap rests at cutZ + clickGapMm (default 4.2 mm) so the '+' stem engages 4.0 mm inside the
+  //           cap cross socket, and pressing 4.0 mm closes flush to cutZ + 0.2 mm without collision.
   // - compact: switch rests on top of base; solid cap sits cleanly above switch housing.
   // - default (templates/2.5D/cap-only): skirt sits around stem tip.
   const switchBaseZ = isHiddenAssembly
-    ? baseHeightMm - SWITCH_HOUSING_TOP_OFFSET_MM
+    ? baseHeightMm - HIDDEN_SWITCH_POCKET_DEPTH_MM
     : baseHeightMm;
 
   const capSeatZ = isHiddenAssembly
@@ -871,18 +876,18 @@ function SceneContent({
 
   return (
     <>
-      <color attach="background" args={['#0b1120']} />
-      <fog attach="fog" args={['#0b1120', 180, 420]} />
+      <color attach="background" args={['#0C0D10']} />
+      <fog attach="fog" args={['#0C0D10', 180, 420]} />
 
-      {/* 3-Point Studio CAD Lighting */}
-      <hemisphereLight args={['#dbeafe', '#1e293b', 0.65]} />
+      {/* 3-Point Neutral/Warm Studio Lighting (high contrast for light & dark prints) */}
+      <hemisphereLight args={['#f4f4f5', '#18181b', 0.62]} />
       <ambientLight intensity={0.28} />
 
-      {/* Key light with soft shadows */}
+      {/* Warm soft key light with crisp shadows */}
       <directionalLight
         position={[70, 105, 65]}
-        intensity={1.55}
-        color="#f8fafc"
+        intensity={1.65}
+        color="#fff7ed"
         castShadow
         shadow-mapSize-width={1024}
         shadow-mapSize-height={1024}
@@ -895,40 +900,40 @@ function SceneContent({
         shadow-bias={-0.0004}
       />
 
-      {/* Cool rim light (accent edge definition) */}
-      <directionalLight position={[-65, 42, -58]} intensity={0.85} color="#38bdf8" />
+      {/* Subtle cool neutral rim light (edge separation) */}
+      <directionalLight position={[-65, 42, -58]} intensity={0.85} color="#d4d4d8" />
 
-      {/* Gentle fill light */}
-      <directionalLight position={[-50, 26, 55]} intensity={0.45} color="#e2e8f0" />
+      {/* Balanced neutral fill light */}
+      <directionalLight position={[-50, 26, 55]} intensity={0.55} color="#e4e4e7" />
 
-      {/* Creality K1 Max Build Plate Grid (10 mm minor / 50 mm major) */}
+      {/* Creality K1 Max Graphite Build Plate Grid (10 mm minor / 50 mm major) */}
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.04, 0]} receiveShadow>
         <planeGeometry args={[300, 300]} />
-        <meshStandardMaterial color="#0f172a" roughness={0.92} metalness={0.05} />
+        <meshStandardMaterial color="#101116" roughness={0.94} metalness={0.04} />
       </mesh>
       <Grid
         position={[0, 0, 0]}
         args={[300, 300]}
         cellSize={10}
         cellThickness={0.55}
-        cellColor="#1e293b"
+        cellColor="#1c1e26"
         sectionSize={50}
-        sectionThickness={1.15}
-        sectionColor="#334155"
+        sectionThickness={1.1}
+        sectionColor="#292d38"
         fadeDistance={240}
-        fadeStrength={1.2}
+        fadeStrength={1.25}
         infiniteGrid={false}
       />
 
-      {/* Subtle plate scale markers (0, 50mm axes) */}
+      {/* Discrete plate scale markers (0, 50mm axes) */}
       <group position={[0, 0.02, 0]}>
         <mesh position={[25, 0, 0]}>
-          <boxGeometry args={[50, 0.06, 0.35]} />
-          <meshBasicMaterial color="#ef4444" transparent opacity={0.55} />
+          <boxGeometry args={[50, 0.05, 0.28]} />
+          <meshBasicMaterial color="#ef4444" transparent opacity={0.38} />
         </mesh>
         <mesh position={[0, 0, -25]}>
-          <boxGeometry args={[0.35, 0.06, 50]} />
-          <meshBasicMaterial color="#22c55e" transparent opacity={0.55} />
+          <boxGeometry args={[0.28, 0.05, 50]} />
+          <meshBasicMaterial color="#22c55e" transparent opacity={0.38} />
         </mesh>
       </group>
 
@@ -937,9 +942,9 @@ function SceneContent({
         <mesh position={[sectionOffsetMm, 18, 0]} rotation={[0, Math.PI / 2, 0]}>
           <planeGeometry args={[58, 42]} />
           <meshBasicMaterial
-            color="#38bdf8"
+            color="#FF5C28"
             transparent
-            opacity={0.09}
+            opacity={0.07}
             side={THREE.DoubleSide}
             depthWrite={false}
           />
@@ -1026,7 +1031,7 @@ function SceneContent({
             center
             distanceFactor={95}
           >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-slate-600/80 bg-slate-900/90 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-slate-200 shadow-lg backdrop-blur">
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/[0.12] bg-[#141519]/90 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-zinc-200 shadow-lg backdrop-blur">
               BASE · Z=0
             </div>
           </Html>
@@ -1042,7 +1047,7 @@ function SceneContent({
             center
             distanceFactor={95}
           >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-sky-500/60 bg-slate-900/90 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-sky-300 shadow-lg backdrop-blur">
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-[#FF5C28]/45 bg-[#141519]/90 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-[#FF5C28] shadow-lg backdrop-blur">
               TAPA · BOCA ARRIBA
             </div>
           </Html>
@@ -1087,13 +1092,29 @@ export function Viewport3D({
   meshLivePreview = null,
   assemblyConfig = null,
   keyringLivePreview = null,
+  hideTopToolbar = false,
+  soundEnabled: soundEnabledProp,
+  onSoundEnabledChange,
+  resetCameraSignal: resetCameraSignalProp,
 }: Viewport3DProps) {
   const [explodedPercent, setExplodedPercent] = useState(65);
   const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [internalSoundEnabled, setInternalSoundEnabled] = useState(true);
   const [clickCount, setClickCount] = useState(0);
   const [pressTriggerCount, setPressTriggerCount] = useState(0);
-  const [resetCameraSignal, setResetCameraSignal] = useState(0);
+  const [internalResetCameraSignal, setInternalResetCameraSignal] = useState(0);
+
+  const soundEnabled = soundEnabledProp ?? internalSoundEnabled;
+  const resetCameraSignal = resetCameraSignalProp ?? internalResetCameraSignal;
+
+  const toggleSound = useCallback(() => {
+    const next = !soundEnabled;
+    if (onSoundEnabledChange) {
+      onSoundEnabledChange(next);
+    } else {
+      setInternalSoundEnabled(next);
+    }
+  }, [soundEnabled, onSoundEnabledChange]);
 
   const { playDownstroke, playUpstroke } = useMxBlueAudio();
 
@@ -1112,13 +1133,13 @@ export function Viewport3D({
   );
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#0b1120] select-none">
-      {/* Subtle studio vignette */}
+    <div className="relative h-full w-full overflow-hidden bg-[#0C0D10] select-none">
+      {/* Subtle warm/neutral studio vignette */}
       <div
         className="pointer-events-none absolute inset-0 z-0"
         style={{
           background:
-            'radial-gradient(ellipse at 50% 42%, rgba(30, 58, 138, 0.14) 0%, rgba(11, 17, 32, 0) 68%)',
+            'radial-gradient(ellipse at 50% 42%, rgba(255, 244, 232, 0.055) 0%, rgba(12, 13, 16, 0) 68%)',
         }}
       />
 
@@ -1158,66 +1179,68 @@ export function Viewport3D({
         />
       </Canvas>
 
-      {/* Top Floating View Mode Toolbar */}
-      <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
-        <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-900/80 p-1 shadow-xl backdrop-blur-md">
-          {VIEW_MODES.map(({ id, label, icon: Icon }) => {
-            const active = viewMode === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => onViewModeChange(id)}
-                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
-                  active
-                    ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50 shadow-sm'
-                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{label}</span>
-              </button>
-            );
-          })}
+      {/* Top Floating View Mode Toolbar (optional; hidden when App renders unified 48px bar) */}
+      {!hideTopToolbar && (
+        <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
+          <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141519]/88 p-1 shadow-xl backdrop-blur-xl">
+            {VIEW_MODES.map(({ id, label, icon: Icon }) => {
+              const active = viewMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onViewModeChange(id)}
+                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
+                    active
+                      ? 'bg-[#FF5C28]/18 text-[#FF5C28] ring-1 ring-[#FF5C28]/45 shadow-sm'
+                      : 'text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Quick Controls */}
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {isBuilding && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-[#FF5C28]/35 bg-[#141519]/88 px-2.5 py-1.5 text-xs font-medium text-[#FF5C28] shadow-lg backdrop-blur-xl">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{buildingLabel ?? 'Construyendo...'}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleSound}
+              title={soundEnabled ? 'Silenciar click MX Azul' : 'Activar audio MX Azul'}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border backdrop-blur-xl transition-colors ${
+                soundEnabled
+                  ? 'border-white/[0.08] bg-[#141519]/88 text-zinc-100 hover:bg-white/[0.08]'
+                  : 'border-white/[0.06] bg-[#141519]/75 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-300'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setInternalResetCameraSignal((n) => n + 1)}
+              title="Resetear cámara"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#141519]/88 text-zinc-300 backdrop-blur-xl transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
-
-        {/* Right Quick Controls */}
-        <div className="pointer-events-auto flex items-center gap-1.5">
-          {isBuilding && (
-            <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-slate-900/85 px-2.5 py-1.5 text-xs font-medium text-sky-300 shadow-lg backdrop-blur-md">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>{buildingLabel ?? 'Construyendo...'}</span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setSoundEnabled((prev) => !prev)}
-            title={soundEnabled ? 'Silenciar click MX Azul' : 'Activar audio MX Azul'}
-            className={`flex h-8 w-8 items-center justify-center rounded-lg border backdrop-blur-md transition-colors ${
-              soundEnabled
-                ? 'border-slate-700/80 bg-slate-900/80 text-sky-300 hover:bg-slate-800'
-                : 'border-slate-700/60 bg-slate-900/70 text-slate-500 hover:bg-slate-800 hover:text-slate-300'
-            }`}
-          >
-            {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setResetCameraSignal((n) => n + 1)}
-            title="Resetear cámara"
-            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700/80 bg-slate-900/80 text-slate-300 backdrop-blur-md transition-colors hover:bg-slate-800 hover:text-white"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
+      )}
 
       {/* Empty state overlay */}
       {!buildResult && !isBuilding && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="rounded-xl border border-slate-700/70 bg-slate-900/85 px-5 py-3 text-sm text-slate-300 shadow-xl backdrop-blur-md">
+          <div className="rounded-xl border border-white/[0.08] bg-[#141519]/88 px-5 py-3 text-sm text-zinc-300 shadow-xl backdrop-blur-xl">
             Selecciona una plantilla o carga un archivo para generar tu clicker MX.
           </div>
         </div>
@@ -1225,12 +1248,12 @@ export function Viewport3D({
 
       {/* Mode-specific Contextual Sliders (Exploded / Section) */}
       {viewMode === 'exploded' && (
-        <div className="absolute right-1/2 bottom-16 z-20 flex w-72 max-w-[90%] translate-x-1/2 items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/85 px-3.5 py-2 shadow-xl backdrop-blur-md">
-          <Layers className="h-4 w-4 shrink-0 text-sky-400" />
-          <div className="flex flex-1 flex-col gap-0.5">
-            <div className="flex justify-between text-[11px] text-slate-300">
+        <div className="absolute bottom-16 left-1/2 z-20 flex w-72 max-w-[90%] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 px-4 py-2 shadow-xl backdrop-blur-xl">
+          <Layers className="h-3.5 w-3.5 shrink-0 text-[#FF5C28]" />
+          <div className="flex flex-1 flex-col gap-1">
+            <div className="flex justify-between text-[11px] text-zinc-300">
               <span>Separación</span>
-              <span className="font-mono text-sky-300">{explodedPercent}%</span>
+              <span className="font-mono tabular-nums text-[#FF5C28]">{explodedPercent}%</span>
             </div>
             <input
               type="range"
@@ -1239,19 +1262,19 @@ export function Viewport3D({
               step={1}
               value={explodedPercent}
               onChange={(e) => setExplodedPercent(Number(e.target.value))}
-              className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-700 accent-sky-400"
+              className="cf-slider h-[3px] w-full cursor-pointer appearance-none rounded-full bg-[#262830] accent-[#FF5C28]"
             />
           </div>
         </div>
       )}
 
       {viewMode === 'section' && (
-        <div className="absolute right-1/2 bottom-16 z-20 flex w-80 max-w-[92%] translate-x-1/2 items-center gap-3 rounded-xl border border-sky-500/40 bg-slate-900/85 px-3.5 py-2 shadow-xl backdrop-blur-md">
-          <Scissors className="h-4 w-4 shrink-0 text-sky-400" />
-          <div className="flex flex-1 flex-col gap-0.5">
-            <div className="flex justify-between text-[11px] text-slate-300">
+        <div className="absolute bottom-16 left-1/2 z-20 flex w-80 max-w-[92%] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 px-4 py-2 shadow-xl backdrop-blur-xl">
+          <Scissors className="h-3.5 w-3.5 shrink-0 text-[#FF5C28]" />
+          <div className="flex flex-1 flex-col gap-1">
+            <div className="flex justify-between text-[11px] text-zinc-300">
               <span>Plano de corte X</span>
-              <span className="font-mono text-sky-300">
+              <span className="font-mono tabular-nums text-[#FF5C28]">
                 {sectionOffsetMm >= 0 ? `+${sectionOffsetMm.toFixed(1)}` : sectionOffsetMm.toFixed(1)}{' '}
                 mm
               </span>
@@ -1263,57 +1286,54 @@ export function Viewport3D({
               step={0.5}
               value={sectionOffsetMm}
               onChange={(e) => setSectionOffsetMm(Number(e.target.value))}
-              className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-700 accent-sky-400"
+              className="cf-slider h-[3px] w-full cursor-pointer appearance-none rounded-full bg-[#262830] accent-[#FF5C28]"
             />
           </div>
           <button
             type="button"
             onClick={() => setSectionOffsetMm(0)}
-            className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white"
+            className="rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
           >
             0
           </button>
         </div>
       )}
 
-      {/* Bottom Floating Bar: Dimensions HUD + "Probar Click" Action */}
-      <div className="pointer-events-none absolute right-3 bottom-3 left-3 z-20 flex flex-wrap items-end justify-between gap-2">
-        {/* Discreet CAD Dimensions HUD */}
-        <div className="pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-700/70 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
-          <div className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-slate-400" />
-            <span className="text-slate-400">Base:</span>
-            <span className="font-mono text-slate-100">
-              {baseMetrics
-                ? `${baseMetrics.dims.x.toFixed(1)}×${baseMetrics.dims.y.toFixed(1)}×${baseMetrics.dims.z.toFixed(1)} mm`
-                : '—'}
-            </span>
-          </div>
-          <span className="hidden h-3 w-px bg-slate-700 sm:inline-block" />
-          <div className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-sky-400" />
-            <span className="text-slate-400">Tapa:</span>
-            <span className="font-mono text-slate-100">
-              {capMetrics
-                ? `${capMetrics.dims.x.toFixed(1)}×${capMetrics.dims.y.toFixed(1)}×${capMetrics.dims.z.toFixed(1)} mm`
-                : '—'}
-            </span>
-          </div>
-          <span className="hidden h-3 w-px bg-slate-700 sm:inline-block" />
-          <div className="flex items-center gap-1">
-            <span className="text-slate-400">Clicks:</span>
-            <span className="font-mono font-semibold text-sky-300">{clickCount}</span>
-          </div>
+      {/* Centered Bottom Precision Capsule: Dimensions HUD + "Probar Click" */}
+      <div className="pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 py-1.5 pr-1.5 pl-4 text-[11px] text-zinc-300 shadow-2xl backdrop-blur-xl">
+        <div className="hidden items-center gap-1.5 whitespace-nowrap sm:flex">
+          <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+          <span className="text-zinc-500">Base</span>
+          <span className="font-mono tabular-nums text-zinc-100">
+            {baseMetrics
+              ? `${baseMetrics.dims.x.toFixed(1)}×${baseMetrics.dims.y.toFixed(1)}×${baseMetrics.dims.z.toFixed(1)}`
+              : '—'}
+          </span>
+        </div>
+        <span className="hidden h-3 w-px bg-white/[0.08] sm:inline-block" />
+        <div className="hidden items-center gap-1.5 whitespace-nowrap md:flex">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#FF5C28]" />
+          <span className="text-zinc-500">Tapa</span>
+          <span className="font-mono tabular-nums text-zinc-100">
+            {capMetrics
+              ? `${capMetrics.dims.x.toFixed(1)}×${capMetrics.dims.y.toFixed(1)}×${capMetrics.dims.z.toFixed(1)}`
+              : '—'}
+          </span>
+        </div>
+        <span className="hidden h-3 w-px bg-white/[0.08] md:inline-block" />
+        <div className="flex items-center gap-1 whitespace-nowrap">
+          <span className="text-zinc-500">Clicks</span>
+          <span className="font-mono font-semibold tabular-nums text-zinc-100">{clickCount}</span>
         </div>
 
-        {/* Prominent "Probar Click" Simulator Button */}
         <button
           type="button"
           onClick={triggerClick}
           disabled={!buildResult || viewMode === 'plate'}
-          className="pointer-events-auto flex items-center gap-2 rounded-xl border border-sky-400/50 bg-sky-500/90 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-sky-500/20 backdrop-blur-md transition-all hover:bg-sky-400 active:scale-95 disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-slate-800/80 disabled:text-slate-500 disabled:shadow-none"
+          aria-label="Probar Click"
+          className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#FF5C28] px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-[0_2px_10px_rgba(255,92,40,0.3)] transition-all hover:bg-[#ff6f42] active:translate-y-0.5 active:shadow-none disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500 disabled:shadow-none"
         >
-          <MousePointerClick className="h-4 w-4" />
+          <MousePointerClick className="h-3.5 w-3.5" />
           <span>Probar Click</span>
         </button>
       </div>

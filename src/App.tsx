@@ -3,19 +3,23 @@ import type * as THREE from 'three';
 import {
   AlertTriangle,
   Archive,
-  Calculator,
+  Box,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
-  Cpu,
   Download,
-  Keyboard,
+  Image as ImageIcon,
+  Layers,
+  LayoutGrid,
   Loader2,
-  PanelLeftClose,
-  PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
+  PanelLeft,
+  PanelRight,
+  RotateCcw,
+  Scissors,
+  Shapes,
+  Sliders,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -84,8 +88,8 @@ const INITIAL_IMAGE_CONFIG: Image25DConfig = {
   sizeMm: 30,
   resolution: 40,
   reliefHeightMm: 1.6,
-  baseColorHex: '#1e293b',
-  layerColors: ['#0f172a', '#38bdf8', '#f8fafc', '#fbbf24'],
+  baseColorHex: '#18181b',
+  layerColors: ['#18181b', '#FF5C28', '#f4f4f5', '#a1a1aa'],
 };
 
 const INITIAL_MESH_CONFIG: Mesh3DConfig = {
@@ -103,9 +107,22 @@ const INITIAL_MESH_CONFIG: Mesh3DConfig = {
   switchOffsetYMm: 0,
   addReinforcementPedestal: false,
   yUpToZUp: true,
-  baseColorHex: '#334155',
-  capColorHex: '#38bdf8',
+  baseColorHex: '#27272a',
+  capColorHex: '#e4e4e7',
 };
+
+const MODE_TABS: Array<{ id: ClickerMode; label: string; icon: typeof Shapes }> = [
+  { id: 'template', label: 'Plantillas', icon: Shapes },
+  { id: 'image25d', label: 'Imagen 2.5D', icon: ImageIcon },
+  { id: 'mesh3d', label: 'Modelo 3D', icon: Box },
+];
+
+const VIEW_TABS: Array<{ id: ViewportViewMode; label: string; icon: typeof Box }> = [
+  { id: 'assembled', label: 'Ensamblado', icon: Box },
+  { id: 'exploded', label: 'Explotada', icon: Layers },
+  { id: 'section', label: 'Corte', icon: Scissors },
+  { id: 'plate', label: 'Placa K1', icon: LayoutGrid },
+];
 
 interface BuiltColorMeta {
   mode: ClickerMode;
@@ -115,6 +132,11 @@ interface BuiltColorMeta {
   base: string;
   cap: string;
   layerColors: [string, string, string, string];
+}
+
+function sliderPctStyle(value: number, min: number, max: number): React.CSSProperties {
+  const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
+  return { '--slider-pct': `${pct.toFixed(1)}%` } as React.CSSProperties;
 }
 
 function sanitizeSlug(raw: string): string {
@@ -149,6 +171,10 @@ export function App() {
   const [mode, setMode] = useState<ClickerMode>('template');
   const [viewMode, setViewMode] = useState<ViewportViewMode>('assembled');
 
+  // Controles de estudio conectados con Viewport3D
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [resetCameraSignal, setResetCameraSignal] = useState(0);
+
   const [templateConfig, setTemplateConfig] = useState<TemplateConfig>(INITIAL_TEMPLATE_CONFIG);
   const [imageConfig, setImageConfig] = useState<Image25DConfig>(INITIAL_IMAGE_CONFIG);
   const [meshConfig, setMeshConfig] = useState<Mesh3DConfig>(INITIAL_MESH_CONFIG);
@@ -166,7 +192,7 @@ export function App() {
   const [costConfig, setCostConfig] = useState<WorkshopCostConfig>(DEFAULT_WORKSHOP_COST);
   const [costExpanded, setCostExpanded] = useState(false);
 
-  // Responsive panel toggles (ambos abiertos en desktop >= 1024px)
+  // Paneles flotantes (abiertos en desktop >= 1024px)
   const [leftOpen, setLeftOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
@@ -174,7 +200,7 @@ export function App() {
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
 
-  // Datos de entrada para modos Imagen 2.5D y STL/GLB
+  // Datos de entrada para modos Imagen 2.5D y Modelo 3D
   const [heightGrid, setHeightGrid] = useState<HeightGrid>(() => createSampleHeightGrid(40, 40));
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [isDecodingImage, setIsDecodingImage] = useState(false);
@@ -185,7 +211,7 @@ export function App() {
   const [meshKey, setMeshKey] = useState<string>('sample-demo-0');
   const [isLoadingMesh, setIsLoadingMesh] = useState(false);
 
-  // Resultado CSG crudo del Web Worker + snapshot de colores con que se construyó
+  // Resultado CSG del Web Worker + snapshot de colores
   const [rawBuildResult, setRawBuildResult] = useState<ClickerBuildResult | null>(null);
   const [builtColorMeta, setBuiltColorMeta] = useState<BuiltColorMeta | null>(null);
   const [isBuilding, setIsBuilding] = useState(false);
@@ -233,7 +259,28 @@ export function App() {
   const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setToast({ text, tone });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  }, []);
+
+  // Toggle responsivo: en pantallas estrechas evitar solapar los dos paneles
+  const handleToggleLeft = useCallback(() => {
+    setLeftOpen((prev) => {
+      const next = !prev;
+      if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setRightOpen(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleRight = useCallback(() => {
+    setRightOpen((prev) => {
+      const next = !prev;
+      if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setLeftOpen(false);
+      }
+      return next;
+    });
   }, []);
 
   // Instanciar Web Worker CSG y limpiar al desmontar
@@ -249,7 +296,7 @@ export function App() {
         window.setTimeout(() => disposeResult(prevResult), 0);
       },
       onError: (msg) => {
-        setErrorMessage(`Error al construir el modelo 3D: ${msg}`);
+        setErrorMessage(`Error CSG: ${msg}`);
         setIsBuilding(false);
       },
     });
@@ -301,10 +348,10 @@ export function App() {
 
   const activePresetName = useMemo(() => {
     const match = presets.find((p) => p.id === activePresetId);
-    return match ? match.name : 'Ajuste personalizado';
+    return match ? match.name : 'Personalizado';
   }, [presets, activePresetId]);
 
-  // Resumen de transformación 60 FPS en CPU (sin clonar geometría ni ejecutar CSG)
+  // Resumen de transformación 60 FPS en CPU
   const meshTransformSummary = useMemo(() => {
     if (mode !== 'mesh3d') return null;
     return computeMeshTransformSummary(sourceMesh, meshConfig, tolerances);
@@ -325,7 +372,6 @@ export function App() {
     tolerances,
   ]);
 
-  // ¿El usuario está modificando parámetros 3D pendientes de confirmar en el worker?
   const hasPendingMeshCommit =
     mode === 'mesh3d' &&
     (meshConfig.switchStyle !== committedMeshConfig.switchStyle ||
@@ -370,7 +416,7 @@ export function App() {
     [isKeyringDragging, hasPendingKeyringCommit, keyring, committedKeyring]
   );
 
-  // Reconstrucción CSG en Web Worker (sin depender de colores ni infillFactor)
+  // Reconstrucción CSG en Web Worker
   useEffect(() => {
     const client = workerClientRef.current;
     if (!client) return;
@@ -444,13 +490,11 @@ export function App() {
     };
   }, [
     mode,
-    // Template geometric deps ONLY (NO colors!)
     templateConfig.templateId,
     templateConfig.scaleMm,
     templateConfig.reliefHeightMm,
     templateConfig.initialsText,
     templateConfig.initialsShape,
-    // Image 2.5D geometric deps ONLY (NO colors!)
     imageConfig.levels,
     imageConfig.thresholdBias,
     imageConfig.invertRelief,
@@ -458,7 +502,6 @@ export function App() {
     imageConfig.resolution,
     imageConfig.reliefHeightMm,
     heightGrid,
-    // Mesh 3D COMMITTED geometric deps ONLY (NO colors, NO clickGapMm!)
     meshKey,
     sourceMesh,
     committedMeshConfig.switchStyle,
@@ -473,12 +516,11 @@ export function App() {
     committedMeshConfig.switchOffsetYMm,
     committedMeshConfig.addReinforcementPedestal,
     committedMeshConfig.yUpToZUp,
-    // Mechanical tolerances & committed keyring
     tolerances,
     committedKeyring,
   ]);
 
-  // Overlay instantáneo de colores e infill sobre la geometría en memoria (<0.1 ms, cero CSG)
+  // Overlay instantáneo de colores e infill
   const buildResult = useMemo<ClickerBuildResult | null>(() => {
     if (!rawBuildResult) return null;
 
@@ -525,7 +567,7 @@ export function App() {
     costConfig.infillFactor,
   ]);
 
-  // Métricas de impresión & costo en Quetzales (Q) — instantáneo sin re-escanear triángulos
+  // Métricas Taller 3D (Q)
   const workshopEstimate = useMemo(() => {
     if (!buildResult) {
       return {
@@ -591,7 +633,7 @@ export function App() {
         showToast(`Imagen cargada: ${file.name}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Formato no compatible.';
-        setErrorMessage(`Error al leer la imagen "${file.name}": ${msg}`);
+        setErrorMessage(`Imagen inválida: ${msg}`);
         showToast('No se pudo leer la imagen', 'error');
       } finally {
         setIsDecodingImage(false);
@@ -611,7 +653,7 @@ export function App() {
     showToast('Patrón demo 2.5D cargado');
   }, [showToast]);
 
-  // Handlers de STL/GLB: live 60 FPS GPU preview + commit CSG al soltar o tras 350 ms
+  // Handlers de Modelo 3D: live 60 FPS GPU preview + commit CSG
   const handleMeshConfigChange = useCallback((next: Mesh3DConfig) => {
     setMeshConfig(next);
     const prev = meshConfigRef.current;
@@ -629,7 +671,7 @@ export function App() {
       next.addReinforcementPedestal !== prev.addReinforcementPedestal ||
       next.yUpToZUp !== prev.yUpToZUp;
 
-    if (!geomChanged) return; // Solo cambió color: cero CSG!
+    if (!geomChanged) return;
 
     if (meshCommitTimerRef.current) window.clearTimeout(meshCommitTimerRef.current);
     meshCommitTimerRef.current = window.setTimeout(() => {
@@ -665,7 +707,7 @@ export function App() {
     setCommittedMeshConfig(meshConfigRef.current);
   }, []);
 
-  // Handlers de argolla: preview instantáneo GPU 60 FPS + commit CSG al soltar o tras 350 ms
+  // Handlers de argolla
   const handleKeyringChange = useCallback((next: KeyringConfig) => {
     setKeyring(next);
     if (keyringCommitTimerRef.current) window.clearTimeout(keyringCommitTimerRef.current);
@@ -721,10 +763,10 @@ export function App() {
         if (prev && prev !== geo) {
           window.setTimeout(() => prev.dispose(), 0);
         }
-        showToast(`Malla 3D cargada: ${file.name}`);
+        showToast(`Malla cargada: ${file.name}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Archivo STL/GLB inválido.';
-        setErrorMessage(`Error al importar "${file.name}": ${msg}`);
+        setErrorMessage(`Error 3D: ${msg}`);
         showToast('No se pudo cargar el modelo 3D', 'error');
       } finally {
         setIsLoadingMesh(false);
@@ -756,7 +798,7 @@ export function App() {
     (preset: TolerancePreset) => {
       setActivePresetId(preset.id);
       setTolerances({ ...preset.tolerances });
-      showToast(`Preset aplicado: ${preset.name}`);
+      showToast(`Preset: ${preset.name}`);
     },
     [showToast]
   );
@@ -835,7 +877,7 @@ export function App() {
       const slug = sanitizeSlug(projectName);
       const blob = await exportClickerZipPack(slug, buildResult, tolerances);
       triggerBrowserDownload(blob, `${slug}-pack-k1max.zip`, 'application/zip');
-      showToast(`Pack ZIP descargado: ${slug}-pack-k1max.zip`);
+      showToast(`Pack ZIP descargado`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error al empaquetar ZIP.';
       showToast(msg, 'error');
@@ -859,10 +901,10 @@ export function App() {
       pack.baseTestGeometry.dispose();
       pack.stemTestGeometry.dispose();
       pack.combinedGeometry.dispose();
-      showToast('STL de Test de Tolerancia (8 min) descargado');
+      showToast('Test de Tolerancia (8 min) descargado');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error al generar el test.';
-      setErrorMessage(`Error en Test de Tolerancia: ${msg}`);
+      setErrorMessage(`Test: ${msg}`);
       showToast(msg, 'error');
     }
   }, [tolerances, showToast]);
@@ -873,281 +915,421 @@ export function App() {
     warningsKey !== dismissedWarningsKey;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b1120] text-slate-100">
-      {/* Header compacto de taller */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-slate-800/90 bg-[#0d1424]/95 px-3 backdrop-blur-md sm:px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setLeftOpen((v) => !v)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 transition-colors hover:border-sky-400/50 hover:text-sky-300 cursor-pointer"
-            title={leftOpen ? 'Ocultar panel de diseño' : 'Mostrar panel de diseño'}
-            aria-label="Alternar panel izquierdo"
-          >
-            {leftOpen ? (
-              <PanelLeftClose className="h-4 w-4" />
-            ) : (
-              <PanelLeftOpen className="h-4 w-4" />
-            )}
-          </button>
+    <div className="relative h-screen w-screen overflow-hidden bg-[#0C0D10] text-[#F4F4F5]">
+      {/* Visor 3D a pantalla completa (Viewport-First) */}
+      <main className="fixed inset-0 z-0 bg-[#0C0D10]">
+        <Viewport3D
+          buildResult={buildResult}
+          tolerances={tolerances}
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+          isBuilding={isBuilding}
+          buildingLabel={mode === 'mesh3d' ? 'Calculando corte…' : 'Construyendo…'}
+          baseColorHex={activeBaseColorHex}
+          meshLivePreview={meshLivePreview}
+          keyringLivePreview={keyringLivePreview}
+          hideTopToolbar={true}
+          soundEnabled={soundEnabled}
+          onSoundEnabledChange={setSoundEnabled}
+          resetCameraSignal={resetCameraSignal}
+          assemblyConfig={
+            mode === 'mesh3d' && meshConfig.convertMode === 'split'
+              ? {
+                  switchStyle: meshConfig.switchStyle,
+                  clickGapMm: meshConfig.clickGapMm,
+                }
+              : null
+          }
+        />
+      </main>
 
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-400 to-cyan-600 text-slate-950 shadow-lg shadow-sky-500/20">
-            <Keyboard className="h-4.5 w-4.5" />
+      {/* Barra superior flotante de 48px */}
+      <header
+        data-testid="top-bar"
+        className="cf-glass fixed top-3 right-3 left-3 z-30 flex h-12 items-center justify-between gap-2 rounded-2xl px-2.5 sm:px-3"
+      >
+        {/* Izquierda: Marca + pill segmentado de modo */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
+            <span
+              className="flex h-6 w-6 items-center justify-center rounded-md bg-[#FF5C28] text-white shadow-sm"
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none">
+                <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.8" />
+                <path d="M8 5.4v5.2M5.4 8h5.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+            </span>
+            <span className="hidden text-[13px] font-semibold tracking-tight text-[#F4F4F5] md:inline">
+              ClickerForge
+            </span>
           </div>
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-sm font-bold tracking-tight text-white">
-                ClickerForge <span className="text-sky-400">3D</span>
-              </h1>
-              <span className="hidden rounded-full border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300 sm:inline-block">
-                MX Clicker Studio
-              </span>
-            </div>
-            <p className="truncate text-[10px] text-slate-400">
-              Fábrica MX · Creality K1 Max · OrcaSlicer
-            </p>
+          <div
+            className="flex items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.06]"
+            role="tablist"
+            aria-label="Modo de diseño"
+          >
+            {MODE_TABS.map((tab) => {
+              const Icon = tab.icon;
+              const active = mode === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`mode-tab-${tab.id}`}
+                  onClick={() => setMode(tab.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#F4F4F5] text-[#0C0D10]'
+                      : 'text-zinc-400 hover:text-[#F4F4F5]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden sm:inline">{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <div className="hidden items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] sm:flex">
+        {/* Centro: Pill segmentado de vistas */}
+        <div
+          className="hidden items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.06] xl:flex"
+          role="tablist"
+          aria-label="Modo de vista 3D"
+        >
+          {VIEW_TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = viewMode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`view-tab-${tab.id}`}
+                onClick={() => setViewMode(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[#FF5C28] text-white'
+                    : 'text-zinc-400 hover:text-[#F4F4F5]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Derecha: Estado + Audio MX + Reset cámara + Tolerancias + Toggles paneles */}
+        <div className="flex shrink-0 items-center gap-1">
+          <div
+            data-testid="status-indicator"
+            className="mr-1 hidden items-center gap-1.5 px-2 text-[11px] lg:flex"
+          >
             {isBuilding ? (
               <>
-                <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
-                <span className="text-sky-300">
-                  {mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo CSG…'}
-                </span>
+                <Loader2 className="h-3 w-3 animate-spin text-[#FF5C28]" />
+                <span className="text-zinc-300">Procesando</span>
               </>
             ) : errorMessage ? (
               <>
-                <AlertTriangle className="h-3 w-3 text-rose-400" />
-                <span className="text-rose-300">Revisar error</span>
+                <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+                <span className="text-rose-300">Error</span>
               </>
             ) : (
               <>
-                <Cpu className="h-3 w-3 text-emerald-400" />
-                <span className="text-slate-300">Listo · +Z arriba</span>
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span className="text-zinc-400">Listo</span>
               </>
             )}
           </div>
 
           <button
             type="button"
-            onClick={() => setRightOpen((v) => !v)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 transition-colors hover:border-sky-400/50 hover:text-sky-300 cursor-pointer"
-            title={rightOpen ? 'Ocultar panel de taller' : 'Mostrar panel de taller'}
+            data-testid="toggle-sound-btn"
+            onClick={() => setSoundEnabled((v) => !v)}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+              soundEnabled
+                ? 'text-[#F4F4F5] hover:bg-white/[0.08]'
+                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-300'
+            }`}
+            title={soundEnabled ? 'Silenciar audio MX' : 'Activar audio MX'}
+            aria-label={soundEnabled ? 'Silenciar audio MX' : 'Activar audio MX'}
+          >
+            {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            data-testid="reset-camera-btn"
+            onClick={() => setResetCameraSignal((n) => n + 1)}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
+            title="Restablecer cámara"
+            aria-label="Restablecer cámara"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="topbar-tolerances-btn"
+            onClick={() => setToleranceModalOpen(true)}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
+            title="Tolerancias MX y presets K1 Max"
+            aria-label="Abrir tolerancias MX"
+          >
+            <Sliders className="h-3.5 w-3.5" />
+          </button>
+
+          <span className="mx-1 h-4 w-px bg-white/[0.08]" aria-hidden="true" />
+
+          <button
+            type="button"
+            data-testid="toggle-left-panel-btn"
+            onClick={handleToggleLeft}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+              leftOpen
+                ? 'bg-white/[0.08] text-[#F4F4F5]'
+                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+            }`}
+            title={leftOpen ? 'Ocultar inspector' : 'Mostrar inspector'}
+            aria-label="Alternar panel izquierdo"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="toggle-right-panel-btn"
+            onClick={handleToggleRight}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
+              rightOpen
+                ? 'bg-white/[0.08] text-[#F4F4F5]'
+                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+            }`}
+            title={rightOpen ? 'Ocultar resumen y exportación' : 'Mostrar resumen y exportación'}
             aria-label="Alternar panel derecho"
           >
-            {rightOpen ? (
-              <PanelRightClose className="h-4 w-4" />
-            ) : (
-              <PanelRightOpen className="h-4 w-4" />
-            )}
+            <PanelRight className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {/* Workspace principal */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-        {/* Panel izquierdo: Sidebar */}
-        {leftOpen && (
-          <div className="h-[44vh] shrink-0 overflow-hidden border-b border-slate-800/80 lg:h-full lg:border-b-0">
-            <Sidebar
-              mode={mode}
-              onModeChange={setMode}
-              templateConfig={templateConfig}
-              onTemplateConfigChange={setTemplateConfig}
-              onSelectTemplate={handleSelectTemplate}
-              imageConfig={imageConfig}
-              onImageConfigChange={setImageConfig}
-              imagePreviewUrl={imagePreviewUrl}
-              onUploadImageFile={handleUploadImageFile}
-              onUseSampleImage={handleUseSampleImage}
-              isDecodingImage={isDecodingImage}
-              meshConfig={meshConfig}
-              meshSummary={meshTransformSummary}
-              onMeshConfigChange={handleMeshConfigChange}
-              onMeshConfigCommitImmediate={handleMeshConfigCommitImmediate}
-              onMeshSliderStart={handleMeshSliderStart}
-              onMeshSliderCommit={handleMeshSliderCommit}
-              onUploadMeshFile={handleUploadMeshFile}
-              onUseSampleMesh={handleUseSampleMesh}
-              isLoadingMesh={isLoadingMesh}
-              keyring={keyring}
-              onKeyringChange={handleKeyringChange}
-              onKeyringCommitImmediate={handleKeyringCommitImmediate}
-              onKeyringSliderStart={handleKeyringSliderStart}
-              onKeyringSliderCommit={handleKeyringSliderCommit}
-              tolerances={tolerances}
-              activePresetName={activePresetName}
-              onOpenToleranceModal={() => setToleranceModalOpen(true)}
-              onExportToleranceTest={handleExportToleranceTest}
-            />
-          </div>
-        )}
+      {/* Selector compacto de vista en pantallas < xl (centrado bajo topbar) */}
+      <div className="cf-glass fixed top-[68px] left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-xl p-0.5 xl:hidden">
+        {VIEW_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = viewMode === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setViewMode(tab.id)}
+              className={`inline-flex items-center gap-1 rounded-[10px] px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+                active ? 'bg-[#FF5C28] text-white' : 'text-zinc-400 hover:text-[#F4F4F5]'
+              }`}
+              title={tab.label}
+              aria-label={tab.label}
+            >
+              <Icon className="h-3 w-3 shrink-0" />
+              <span className="hidden sm:inline">{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
 
-        {/* Centro: Visor 3D */}
-        <main className="relative min-h-[280px] min-w-0 flex-1 overflow-hidden bg-[#0b1120]">
-          <Viewport3D
-            buildResult={buildResult}
-            tolerances={tolerances}
-            viewMode={viewMode}
-            onViewModeChange={setViewMode}
-            isBuilding={isBuilding}
-            buildingLabel={mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo…'}
-            baseColorHex={activeBaseColorHex}
-            meshLivePreview={meshLivePreview}
-            keyringLivePreview={keyringLivePreview}
-            assemblyConfig={
-              mode === 'mesh3d' && meshConfig.convertMode === 'split'
-                ? {
-                    switchStyle: meshConfig.switchStyle,
-                    clickGapMm: meshConfig.clickGapMm,
-                  }
-                : null
-            }
-          />
-
-          {/* Banner de errores o advertencias */}
-          {(errorMessage || showWarnings) && (
-            <div className="pointer-events-none absolute right-3 bottom-14 left-3 z-20 flex flex-col gap-2 sm:left-auto sm:max-w-md">
-              {errorMessage && (
-                <div className="pointer-events-auto flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/90 px-3 py-2 text-xs text-rose-100 shadow-lg backdrop-blur-md">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                  <p className="flex-1 leading-snug">{errorMessage}</p>
-                  <button
-                    type="button"
-                    onClick={() => setErrorMessage(null)}
-                    className="rounded p-0.5 text-rose-300 hover:bg-rose-900/60 cursor-pointer"
-                    aria-label="Cerrar error"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+      {/* Micro-etiquetas de 1 línea para toast / error / warning */}
+      {(toast || errorMessage || showWarnings) && (
+        <div className="pointer-events-none fixed top-[72px] left-1/2 z-40 flex max-w-[min(460px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5">
+          {toast && (
+            <div
+              className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-medium text-[#F4F4F5]"
+              role="status"
+              aria-live="polite"
+            >
+              {toast.tone === 'success' ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
               )}
-
-              {showWarnings && buildResult && (
-                <div className="pointer-events-auto flex items-start gap-2 rounded-xl border border-amber-400/35 bg-slate-950/88 px-3 py-2 text-xs text-amber-100 shadow-lg backdrop-blur-md">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                  <ul className="flex-1 space-y-0.5 text-[11px] leading-snug">
-                    {buildResult.warnings.map((w, idx) => (
-                      <li key={idx}>{w}</li>
-                    ))}
-                  </ul>
-                  <button
-                    type="button"
-                    onClick={() => setDismissedWarningsKey(warningsKey)}
-                    className="rounded p-0.5 text-amber-300 hover:bg-slate-800 cursor-pointer"
-                    aria-label="Ocultar advertencias"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
+              <span className="truncate">{toast.text}</span>
             </div>
           )}
-        </main>
 
-        {/* Panel derecho: Pausas M600, Calculadora Quetzales y Exportación */}
-        {rightOpen && (
-          <aside className="cf-panel flex h-[38vh] w-full shrink-0 flex-col border-t lg:h-full lg:w-[320px] lg:border-t-0 lg:border-l">
-            <div className="flex-1 space-y-3.5 overflow-y-auto p-3.5">
-              {/* Guía de pausas M600 */}
-              <ColorPauseGuide
-                colorLayers={buildResult?.colorLayers ?? []}
-                layerHeightMm={tolerances.layerHeightMm}
-              />
+          {errorMessage && (
+            <div className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full border-rose-500/40 px-3 py-1 text-[11px] text-rose-200">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span className="truncate">{errorMessage}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMessage(null)}
+                className="rounded-full p-0.5 text-rose-300 hover:bg-white/[0.08] cursor-pointer"
+                aria-label="Cerrar error"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
 
-              {/* Calculadora rápida en Quetzales (Q) */}
-              <section className="cf-card rounded-xl p-3.5">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/30">
-                      <Calculator className="h-3.5 w-3.5" />
+          {showWarnings && buildResult && !errorMessage && !toast && (
+            <div className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-zinc-200">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-[#FF5C28]" />
+              <span className="truncate">{buildResult.warnings[0]}</span>
+              {buildResult.warnings.length > 1 && (
+                <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                  +{buildResult.warnings.length - 1}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissedWarningsKey(warningsKey)}
+                className="rounded-full p-0.5 text-zinc-400 hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
+                aria-label="Ocultar aviso"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Panel izquierdo flotante (Inspector) */}
+      {leftOpen && (
+        <div className="cf-glass fixed top-[72px] bottom-3 left-3 z-20 w-[min(308px,calc(100vw-24px))] overflow-hidden rounded-2xl">
+          <Sidebar
+            mode={mode}
+            onModeChange={setMode}
+            templateConfig={templateConfig}
+            onTemplateConfigChange={setTemplateConfig}
+            onSelectTemplate={handleSelectTemplate}
+            imageConfig={imageConfig}
+            onImageConfigChange={setImageConfig}
+            imagePreviewUrl={imagePreviewUrl}
+            onUploadImageFile={handleUploadImageFile}
+            onUseSampleImage={handleUseSampleImage}
+            isDecodingImage={isDecodingImage}
+            meshConfig={meshConfig}
+            meshSummary={meshTransformSummary}
+            onMeshConfigChange={handleMeshConfigChange}
+            onMeshConfigCommitImmediate={handleMeshConfigCommitImmediate}
+            onMeshSliderStart={handleMeshSliderStart}
+            onMeshSliderCommit={handleMeshSliderCommit}
+            onUploadMeshFile={handleUploadMeshFile}
+            onUseSampleMesh={handleUseSampleMesh}
+            isLoadingMesh={isLoadingMesh}
+            keyring={keyring}
+            onKeyringChange={handleKeyringChange}
+            onKeyringCommitImmediate={handleKeyringCommitImmediate}
+            onKeyringSliderStart={handleKeyringSliderStart}
+            onKeyringSliderCommit={handleKeyringSliderCommit}
+            tolerances={tolerances}
+            activePresetName={activePresetName}
+            onOpenToleranceModal={() => setToleranceModalOpen(true)}
+            onExportToleranceTest={handleExportToleranceTest}
+          />
+        </div>
+      )}
+
+      {/* Panel derecho flotante (Resumen, Pausas M600 y Exportación) */}
+      {rightOpen && (
+        <aside
+          data-testid="right-dock"
+          className="cf-glass fixed top-[72px] right-3 bottom-3 z-20 flex w-[min(280px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl"
+        >
+          <div className="flex-1 overflow-y-auto px-4 py-3.5 divide-y divide-white/[0.06]">
+            {/* Resumen Taller 3D */}
+            <section className="space-y-3 pb-3.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[11px] font-semibold tracking-wider text-zinc-300 uppercase">
+                  Taller 3D
+                </h2>
+                <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                  {Math.round(costConfig.infillFactor * 100)}% rell.
+                </span>
+              </div>
+
+              {/* Grilla compacta de 3 métricas con divisores hairline */}
+              <div className="grid grid-cols-3 divide-x divide-white/[0.06]">
+                <div className="pr-2">
+                  <span className="block text-[10px] text-zinc-500">PLA</span>
+                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
+                    {workshopEstimate.gramsPLA.toFixed(1)}
+                    <span className="ml-0.5 text-[10px] font-normal text-zinc-500">g</span>
+                  </span>
+                </div>
+                <div className="px-2">
+                  <span className="block text-[10px] text-zinc-500">K1 Max</span>
+                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
+                    {formatDuration(workshopEstimate.estimatedMinutesK1Max)}
+                  </span>
+                </div>
+                <div className="pl-2">
+                  <span className="block text-[10px] text-zinc-500">Costo</span>
+                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
+                    Q{workshopEstimate.totalCostQ.toFixed(0)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Fila destacada Precio sugerido */}
+              <div className="flex items-baseline justify-between border-t border-white/[0.06] pt-2.5">
+                <span className="text-[11px] text-zinc-400">
+                  Precio sugerido{' '}
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    ×{costConfig.saleMarkupMultiplier.toFixed(1)}
+                  </span>
+                </span>
+                <span className="font-mono text-base font-semibold text-[#F4F4F5] tabular-nums">
+                  Q {workshopEstimate.suggestedPriceQ.toFixed(2)}
+                </span>
+              </div>
+
+              {/* Botón colapsable Editar costos */}
+              <button
+                type="button"
+                data-testid="toggle-cost-editor"
+                onClick={() => setCostExpanded((v) => !v)}
+                className="flex w-full items-center justify-between pt-1 text-[11px] font-medium text-zinc-400 transition-colors hover:text-[#F4F4F5] cursor-pointer"
+              >
+                <span>Editar costos</span>
+                {costExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+
+              {costExpanded && (
+                <div className="space-y-3 border-t border-white/[0.06] pt-2.5 text-[11px]">
+                  <div className="space-y-1 text-[10px] text-zinc-400">
+                    <div className="flex justify-between">
+                      <span>Filamento PLA</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        Q {workshopEstimate.filamentCostQ.toFixed(2)}
+                      </span>
                     </div>
-                    <div>
-                      <h2 className="text-xs font-semibold tracking-wide text-slate-100 uppercase">
-                        Costo Estimado (Taller 3D)
-                      </h2>
-                      <p className="text-[10px] text-slate-400">Referencia rápida en Quetzales (Q)</p>
+                    <div className="flex justify-between">
+                      <span>Switch MX azul</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        Q {workshopEstimate.switchCostQ.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Argolla metálica</span>
+                      <span className="font-mono text-zinc-200 tabular-nums">
+                        Q {workshopEstimate.keyringCostQ.toFixed(2)}
+                      </span>
                     </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-lg bg-slate-950/75 px-2.5 py-2 ring-1 ring-slate-800/80">
-                    <span className="block text-[10px] text-slate-400">Filamento PLA</span>
-                    <span className="font-mono text-sm font-semibold text-sky-300 tabular-nums">
-                      {workshopEstimate.gramsPLA.toFixed(1)} g
-                    </span>
-                  </div>
-                  <div className="rounded-lg bg-slate-950/75 px-2.5 py-2 ring-1 ring-slate-800/80">
-                    <span className="flex items-center gap-1 text-[10px] text-slate-400">
-                      <Clock className="h-2.5 w-2.5" />
-                      Tiempo K1 Max
-                    </span>
-                    <span className="font-mono text-sm font-semibold text-slate-100 tabular-nums">
-                      ~{formatDuration(workshopEstimate.estimatedMinutesK1Max)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="mt-2.5 space-y-1.5 border-y border-slate-800/80 py-2 text-[11px]">
-                  <div className="flex justify-between text-slate-300">
-                    <span>Filamento PLA ({Math.round(costConfig.infillFactor * 100)}% rell.)</span>
-                    <span className="font-mono tabular-nums">
-                      Q {workshopEstimate.filamentCostQ.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-slate-300">
-                    <span>Switch MX azul</span>
-                    <span className="font-mono tabular-nums">
-                      Q {workshopEstimate.switchCostQ.toFixed(2)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-slate-300">
-                    <span>Argolla metálica</span>
-                    <span className="font-mono tabular-nums">
-                      Q {workshopEstimate.keyringCostQ.toFixed(2)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="mt-2.5 flex items-baseline justify-between">
-                  <span className="text-xs font-medium text-slate-300">Costo Total</span>
-                  <span className="font-mono text-base font-bold text-white tabular-nums">
-                    Q {workshopEstimate.totalCostQ.toFixed(2)}
-                  </span>
-                </div>
-
-                <div className="mt-1.5 flex items-center justify-between rounded-lg bg-emerald-500/12 px-2.5 py-2 ring-1 ring-emerald-400/30">
-                  <span className="text-[11px] font-semibold text-emerald-200">
-                    Precio Sugerido (×{costConfig.saleMarkupMultiplier.toFixed(1)})
-                  </span>
-                  <span className="font-mono text-sm font-bold text-emerald-300 tabular-nums">
-                    Q {workshopEstimate.suggestedPriceQ.toFixed(2)}
-                  </span>
-                </div>
-
-                {/* Ajustes rápidos colapsables */}
-                <button
-                  type="button"
-                  onClick={() => setCostExpanded((v) => !v)}
-                  className="mt-2.5 flex w-full items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5 text-[11px] font-medium text-slate-400 transition-colors hover:text-slate-200 cursor-pointer"
-                >
-                  <span>Ajustar precios e infill</span>
-                  {costExpanded ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  )}
-                </button>
-
-                {costExpanded && (
-                  <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
+                  <div className="grid grid-cols-2 gap-2">
                     <label className="space-y-1">
-                      <span className="text-slate-400">PLA / kg (Q)</span>
+                      <span className="block text-[10px] text-zinc-500">PLA/kg (Q)</span>
                       <input
                         type="number"
                         min={50}
@@ -1160,11 +1342,11 @@ export function App() {
                             filamentPricePerKgQ: Math.max(0, parseFloat(e.target.value) || 0),
                           }))
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-400 focus:outline-none"
+                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-slate-400">Switch (Q)</span>
+                      <span className="block text-[10px] text-zinc-500">Switch (Q)</span>
                       <input
                         type="number"
                         min={0}
@@ -1177,11 +1359,11 @@ export function App() {
                             switchCostQ: Math.max(0, parseFloat(e.target.value) || 0),
                           }))
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-400 focus:outline-none"
+                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-slate-400">Argolla (Q)</span>
+                      <span className="block text-[10px] text-zinc-500">Argolla (Q)</span>
                       <input
                         type="number"
                         min={0}
@@ -1194,11 +1376,11 @@ export function App() {
                             keyringCostQ: Math.max(0, parseFloat(e.target.value) || 0),
                           }))
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-400 focus:outline-none"
+                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="text-slate-400">Multiplicador</span>
+                      <span className="block text-[10px] text-zinc-500">Margen (×)</span>
                       <input
                         type="number"
                         min={1}
@@ -1211,76 +1393,89 @@ export function App() {
                             saleMarkupMultiplier: Math.max(1, parseFloat(e.target.value) || 1),
                           }))
                         }
-                        className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100 focus:border-sky-400 focus:outline-none"
-                      />
-                    </label>
-                    <label className="col-span-2 space-y-1">
-                      <div className="flex justify-between">
-                        <span className="text-slate-400">Factor relleno (infill)</span>
-                        <span className="font-mono text-sky-300 tabular-nums">
-                          {Math.round(costConfig.infillFactor * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        className="cf-slider"
-                        min={0.2}
-                        max={1.0}
-                        step={0.05}
-                        value={costConfig.infillFactor}
-                        onChange={(e) =>
-                          setCostConfig((c) => ({
-                            ...c,
-                            infillFactor: parseFloat(e.target.value),
-                          }))
-                        }
+                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
                       />
                     </label>
                   </div>
-                )}
-              </section>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px]">
+                      <span className="text-zinc-500">Relleno (infill)</span>
+                      <span className="font-mono text-[#F4F4F5] tabular-nums">
+                        {Math.round(costConfig.infillFactor * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider"
+                      style={sliderPctStyle(costConfig.infillFactor, 0.2, 1.0)}
+                      min={0.2}
+                      max={1.0}
+                      step={0.05}
+                      value={costConfig.infillFactor}
+                      onChange={(e) =>
+                        setCostConfig((c) => ({
+                          ...c,
+                          infillFactor: parseFloat(e.target.value),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Guía de Pausas M600 */}
+            <div className="pt-3.5">
+              <ColorPauseGuide
+                colorLayers={buildResult?.colorLayers ?? []}
+                layerHeightMm={tolerances.layerHeightMm}
+              />
             </div>
+          </div>
 
-            {/* Botones de exportación fijos al pie */}
-            <div className="shrink-0 space-y-2 border-t border-slate-800/90 bg-slate-950/85 p-3.5">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportBaseSTL}
-                  disabled={!buildResult || isBuilding}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/90 px-2.5 py-2 text-[11px] font-semibold text-slate-100 transition-colors hover:border-sky-400/50 hover:text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5 text-sky-400" />
-                  Descargar Base (.STL)
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExportCapSTL}
-                  disabled={!buildResult || isBuilding}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/90 px-2.5 py-2 text-[11px] font-semibold text-slate-100 transition-colors hover:border-sky-400/50 hover:text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5 text-cyan-400" />
-                  Descargar Tapa (.STL)
-                </button>
-              </div>
+          {/* Exportación fija abajo */}
+          <div className="shrink-0 space-y-2 border-t border-white/[0.06] p-3">
+            <button
+              type="button"
+              data-testid="export-zip-btn"
+              onClick={handleExportZip}
+              disabled={!buildResult || isBuilding || isExportingZip}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF5C28] px-3 py-2.5 text-xs font-semibold text-white shadow-lg shadow-[#FF5C28]/15 transition-colors hover:bg-[#FF6F42] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              {isExportingZip ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" />
+              )}
+              Descargar Pack (.ZIP)
+            </button>
 
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                onClick={handleExportZip}
-                disabled={!buildResult || isBuilding || isExportingZip}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-400 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-sky-500/20 transition-all hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                data-testid="export-base-stl-btn"
+                onClick={handleExportBaseSTL}
+                disabled={!buildResult || isBuilding}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
               >
-                {isExportingZip ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Archive className="h-4 w-4" />
-                )}
-                Descargar Pack Completo (.ZIP)
+                <Download className="h-3 w-3 text-zinc-400" />
+                Base .STL
+              </button>
+              <button
+                type="button"
+                data-testid="export-cap-stl-btn"
+                onClick={handleExportCapSTL}
+                disabled={!buildResult || isBuilding}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              >
+                <Download className="h-3 w-3 text-zinc-400" />
+                Tapa .STL
               </button>
             </div>
-          </aside>
-        )}
-      </div>
+          </div>
+        </aside>
+      )}
 
       {/* Modal de Tolerancias MX & Presets */}
       <ToleranceModal
@@ -1295,26 +1490,6 @@ export function App() {
         onDeletePreset={handleDeletePreset}
         onExportToleranceTest={handleExportToleranceTest}
       />
-
-      {/* Toast discreto */}
-      {toast && (
-        <div
-          className={`cf-toast-in fixed top-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 text-xs font-medium shadow-2xl backdrop-blur-md ${
-            toast.tone === 'success'
-              ? 'border-emerald-400/40 bg-emerald-950/90 text-emerald-100'
-              : 'border-rose-400/40 bg-rose-950/90 text-rose-100'
-          }`}
-          role="status"
-          aria-live="polite"
-        >
-          {toast.tone === 'success' ? (
-            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-          ) : (
-            <AlertTriangle className="h-4 w-4 text-rose-400" />
-          )}
-          {toast.text}
-        </div>
-      )}
     </div>
   );
 }

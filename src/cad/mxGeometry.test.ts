@@ -20,10 +20,14 @@ import {
   BASE_FLOOR_THICKNESS_MM,
   CAP_ROOF_THICKNESS_MM,
   HIDDEN_BASE_FLOOR_MM,
+  HIDDEN_CAP_POCKET_DEPTH_MM,
+  HIDDEN_CAP_POCKET_SIZE_MM,
+  HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM,
   HIDDEN_SWITCH_POCKET_DEPTH_MM,
   attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
+  buildMxHiddenCapFromOuterSolid,
   buildMxSolidCapFromOuterSolid,
   computeCrownKeyringTransform,
   createCrownKeyringGeometry,
@@ -149,14 +153,17 @@ describe('mxGeometry', () => {
   it('calcula alturas nominales MX exactas por defecto (estándar y oculto)', () => {
     expect(BASE_FLOOR_THICKNESS_MM).toBe(1.6);
     expect(CAP_ROOF_THICKNESS_MM).toBe(2.2);
-    expect(HIDDEN_SWITCH_POCKET_DEPTH_MM).toBe(6.6);
+    expect(HIDDEN_SWITCH_POCKET_DEPTH_MM).toBe(2.6);
     expect(HIDDEN_BASE_FLOOR_MM).toBe(1.4);
+    expect(HIDDEN_CAP_POCKET_SIZE_MM).toBe(12.6);
+    expect(HIDDEN_CAP_POCKET_DEPTH_MM).toBe(4.6);
+    expect(HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM).toBe(0.2);
     expect(getBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(12.6, 4);
     expect(getCapBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(8.0, 4);
-    expect(getHiddenBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(19.0, 4);
+    expect(getHiddenBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(15.0, 4);
   });
 
-  it('createMxHiddenSocketCutoutGeometry deja piso de 1.4 mm y pozo superior de 6.6 mm', () => {
+  it('createMxHiddenSocketCutoutGeometry deja piso de 1.4 mm y pozo superior de 2.6 mm', () => {
     const cutout = createMxHiddenSocketCutoutGeometry(DEFAULT_TOLERANCES);
     const bounds = getBounds(cutout);
     expect(bounds.min.z).toBeCloseTo(HIDDEN_BASE_FLOOR_MM, 3);
@@ -164,6 +171,91 @@ describe('mxGeometry', () => {
     expect(bounds.size.x).toBeCloseTo(DEFAULT_TOLERANCES.socketSizeMm + 0.8, 2);
     expect(validateGeometry(cutout).valid).toBe(true);
     cutout.dispose();
+  });
+
+  it('verifica la holgura cinemática real de 4.0 mm en modo oculto al ras', () => {
+    const cutZ = getHiddenBaseHeightMm(DEFAULT_TOLERANCES); // 15.0 mm
+    const baseOuterShape = createRoundedRectShape(24, 24, 4);
+    const baseOuter = extrudeShapeZ(baseOuterShape, cutZ, 0);
+    const hiddenBase = buildMxBaseFromOuterSolid(baseOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING, {
+      switchStyle: 'hidden',
+    });
+
+    const capOuterShape = createRoundedRectShape(24, 24, 4);
+    const capOuter = extrudeShapeZ(capOuterShape, 10, 0);
+    const hiddenCap = buildMxHiddenCapFromOuterSolid(capOuter, DEFAULT_TOLERANCES);
+
+    expect(validateGeometry(hiddenBase).valid).toBe(true);
+    expect(validateGeometry(hiddenCap).valid).toBe(true);
+    expect(validateGeometry(hiddenBase).hasNaN).toBe(false);
+    expect(validateGeometry(hiddenCap).hasNaN).toBe(false);
+
+    const baseBounds = getBounds(hiddenBase);
+    const capBounds = getBounds(hiddenCap);
+    expect(baseBounds.min.z).toBeCloseTo(0, 3);
+    expect(baseBounds.max.z).toBeCloseTo(cutZ, 2);
+    expect(capBounds.min.z).toBeCloseTo(0, 3);
+    expect(capBounds.max.z).toBeCloseTo(10, 2);
+
+    // Verificar que el bolsillo interior (12.6 x 12.6 x 4.6) y el vástago (Z=0.2..4.6) están tallados
+    // usando muestreo de vértices dentro del bolsillo:
+    const capPos = hiddenCap.getAttribute('position');
+    let stemMinZ = Infinity;
+    let pocketRoofZ = -Infinity;
+    for (let i = 0; i < capPos.count; i++) {
+      const x = capPos.getX(i);
+      const y = capPos.getY(i);
+      const z = capPos.getZ(i);
+      const r = Math.hypot(x, y);
+      // Dentro del vástago central (r <= 3.0) y lejos del borde exterior
+      if (r <= 3.0 && z > 0.05 && z < 4.5) {
+        if (z < stemMinZ) stemMinZ = z;
+      }
+      // En el anillo abierto del bolsillo (4.0 < r < 6.0)
+      if (r > 4.0 && r < 6.0 && z > 1.0 && z < 5.0) {
+        if (z > pocketRoofZ) pocketRoofZ = z;
+      }
+    }
+    expect(stemMinZ).toBeCloseTo(HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM, 2);
+    expect(pocketRoofZ).toBeCloseTo(HIDDEN_CAP_POCKET_DEPTH_MM, 2);
+
+    // Verificar que el volumen perdido sea coherente con un bolsillo de 12.6²×4.6 (~710 mm³) menos el vástago (~75 mm³)
+    const capVol = computeMeshVolumeMm3(hiddenCap);
+    const solidVol = computeMeshVolumeMm3(capOuter);
+    expect(solidVol - capVol).toBeGreaterThan(450);
+    expect(solidVol - capVol).toBeLessThan(850);
+
+    // Cinemática física (press = 0.0 mm en reposo vs press = 4.0 mm a fondo):
+    const switchPlateZ = cutZ - HIDDEN_SWITCH_POCKET_DEPTH_MM; // 12.4 mm
+    const switchHousingTopZ = switchPlateZ + 6.6; // 19.0 mm = cutZ + 4.0
+    const switchStemTipRestZ = switchPlateZ + 10.6; // 23.0 mm = cutZ + 8.0
+
+    const capBottomRestZ = cutZ + 4.2; // 19.2 mm
+    const crossBottomRestZ = capBottomRestZ + HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM; // 19.4 mm
+    const crossTopRestZ = crossBottomRestZ + DEFAULT_TOLERANCES.stemDepthMm; // 23.4 mm
+    // En reposo el vástago '+' (cutZ + 8.0 = 23.0) encaja dentro de la cruceta (19.4..23.4)
+    expect(switchStemTipRestZ).toBeGreaterThan(crossBottomRestZ);
+    expect(switchStemTipRestZ).toBeLessThanOrEqual(crossTopRestZ + 1e-4);
+
+    // Al fondo del recorrido (press = 4.0 mm):
+    const pressMm = 4.0;
+    const capBottomPressedZ = capBottomRestZ - pressMm; // cutZ + 0.2 = 15.2 mm
+    const capBaseClearanceMm = capBottomPressedZ - cutZ;
+    const pocketCeilingPressedZ = capBottomPressedZ + HIDDEN_CAP_POCKET_DEPTH_MM; // cutZ + 4.8 = 19.8 mm
+    const verticalHousingClearanceMm = pocketCeilingPressedZ - switchHousingTopZ;
+    const lateralPocketClearanceMm = HIDDEN_CAP_POCKET_SIZE_MM - 11.0;
+
+    expect(capBaseClearanceMm).toBeCloseTo(0.2, 4);
+    expect(capBaseClearanceMm).toBeGreaterThan(0);
+    expect(verticalHousingClearanceMm).toBeCloseTo(0.8, 4);
+    expect(verticalHousingClearanceMm).toBeGreaterThan(0);
+    expect(lateralPocketClearanceMm).toBeCloseTo(1.6, 4);
+    expect(lateralPocketClearanceMm).toBeGreaterThan(0);
+
+    baseOuter.dispose();
+    hiddenBase.dispose();
+    capOuter.dispose();
+    hiddenCap.dispose();
   });
 
   it('buildMxSolidCapFromOuterSolid mantiene tapa maciza con cruceta (+) directa y argolla crown', () => {

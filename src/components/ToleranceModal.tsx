@@ -56,6 +56,11 @@ export function saveTolerancePresets(presets: TolerancePreset[]): void {
   }
 }
 
+function sliderPctStyle(value: number, min: number, max: number): React.CSSProperties {
+  const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
+  return { '--slider-pct': `${pct.toFixed(1)}%` } as React.CSSProperties;
+}
+
 interface ToleranceFieldDef {
   key: keyof SwitchTolerances;
   label: string;
@@ -70,7 +75,7 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   {
     key: 'socketSizeMm',
     label: 'Lado socket MX',
-    description: 'Ajusta el encaje del switch en la base (recomendado 13.90–14.60 mm).',
+    description: 'Encaje del switch en la base (13.90–14.60 mm).',
     min: 13.9,
     max: 14.6,
     step: 0.01,
@@ -78,8 +83,8 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   },
   {
     key: 'plateThicknessMm',
-    label: 'Grosor del labio MX',
-    description: 'Espesor donde traban las pestañas laterales del switch azul.',
+    label: 'Grosor labio MX',
+    description: 'Espesor donde traban las pestañas laterales.',
     min: 1.1,
     max: 2.0,
     step: 0.05,
@@ -88,7 +93,7 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   {
     key: 'innerCavityDepthMm',
     label: 'Cámara inferior',
-    description: 'Profundidad libre para cuerpo y pines metálicos del switch.',
+    description: 'Profundidad libre para cuerpo y pines.',
     min: 7.0,
     max: 12.5,
     step: 0.1,
@@ -97,7 +102,7 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   {
     key: 'stemCrossLengthMm',
     label: 'Largo cruz (+)',
-    description: 'Longitud de cada brazo de la cavidad del vástago en la tapa.',
+    description: 'Longitud de cada brazo de la cavidad.',
     min: 3.85,
     max: 4.5,
     step: 0.01,
@@ -106,7 +111,7 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   {
     key: 'stemCrossWidthMm',
     label: 'Ancho cruz (+)',
-    description: 'Ajusta qué tan firme abraza la tapa el vástago del switch.',
+    description: 'Firmeza de agarre sobre el vástago MX.',
     min: 1.1,
     max: 1.65,
     step: 0.01,
@@ -114,8 +119,8 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   },
   {
     key: 'stemOuterDiameterMm',
-    label: 'Diámetro exterior vástago',
-    description: 'Grosor del cilindro protector alrededor de la cruz (+).',
+    label: 'Ø exterior vástago',
+    description: 'Cilindro protector alrededor de la cruz (+).',
     min: 5.0,
     max: 6.4,
     step: 0.05,
@@ -124,7 +129,7 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   {
     key: 'stemDepthMm',
     label: 'Profundidad vástago',
-    description: 'Largo interno de la ranura en cruz (+) dentro de la tapa.',
+    description: 'Largo interno de la ranura en cruz (+).',
     min: 3.2,
     max: 4.8,
     step: 0.05,
@@ -132,8 +137,8 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   },
   {
     key: 'capTravelClearanceMm',
-    label: 'Holgura de recorrido',
-    description: 'Margen vertical para un click limpio sin rozar el cuerpo.',
+    label: 'Holgura recorrido',
+    description: 'Margen vertical para click limpio.',
     min: 0.8,
     max: 3.5,
     step: 0.05,
@@ -141,8 +146,8 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
   },
   {
     key: 'layerHeightMm',
-    label: 'Altura de capa OrcaSlicer',
-    description: 'Usada para calcular el número exacto de cada pausa M600.',
+    label: 'Altura capa OrcaSlicer',
+    description: 'Calcula el número exacto de cada pausa M600.',
     min: 0.08,
     max: 0.32,
     step: 0.04,
@@ -217,20 +222,17 @@ export function ToleranceModal({
   };
 
   const renderGroup = (group: ToleranceFieldDef['group'], title: string) => (
-    <div className="space-y-2.5">
-      <h3 className="text-[11px] font-semibold tracking-wider text-sky-300 uppercase">
+    <div className="space-y-3 border-t border-white/[0.06] pt-4">
+      <h3 className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
         {title}
       </h3>
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-x-6 gap-y-4 sm:grid-cols-2">
         {TOLERANCE_FIELDS.filter((f) => f.group === group).map((field) => (
-          <div
-            key={field.key}
-            className="rounded-lg border border-slate-800 bg-slate-900/75 p-2.5"
-          >
-            <div className="mb-1 flex items-center justify-between gap-2">
+          <div key={field.key} className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor={`tol-${field.key}`}
-                className="text-xs font-medium text-slate-200"
+                className="text-xs font-medium text-[#F4F4F5]"
               >
                 {field.label}
               </label>
@@ -243,21 +245,22 @@ export function ToleranceModal({
                   step={field.step}
                   value={tolerances[field.key]}
                   onChange={(e) => updateField(field.key, parseFloat(e.target.value))}
-                  className="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right font-mono text-xs text-sky-300 focus:border-sky-400 focus:outline-none tabular-nums"
+                  className="w-16 rounded-md border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-right font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none tabular-nums"
                 />
-                <span className="text-[10px] text-slate-500">mm</span>
+                <span className="font-mono text-[10px] text-zinc-500">mm</span>
               </div>
             </div>
             <input
               type="range"
               className="cf-slider"
+              style={sliderPctStyle(tolerances[field.key], field.min, field.max)}
               min={field.min}
               max={field.max}
               step={field.step}
               value={tolerances[field.key]}
               onChange={(e) => updateField(field.key, parseFloat(e.target.value))}
             />
-            <p className="mt-1 text-[10px] leading-snug text-slate-400">
+            <p className="text-[10px] leading-snug text-zinc-500">
               {field.description}
             </p>
           </div>
@@ -268,31 +271,31 @@ export function ToleranceModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-sm sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0C0D10]/75 p-3 backdrop-blur-md sm:p-6"
       role="dialog"
       aria-modal="true"
       aria-labelledby="tolerance-modal-title"
+      data-testid="tolerance-modal"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-[#0d1424] shadow-2xl shadow-black/70">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#141519]/96 shadow-2xl shadow-black/70">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-3.5">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/30">
-              <Sliders className="h-4.5 w-4.5" />
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FF5C28]/15 text-[#FF5C28]">
+              <Sliders className="h-4 w-4" />
             </div>
             <div>
               <h2
                 id="tolerance-modal-title"
-                className="text-sm font-semibold text-slate-100 sm:text-base"
+                className="text-sm font-semibold text-[#F4F4F5]"
               >
-                Tolerancias MX & Presets Creality K1 Max
+                Tolerancias MX · Presets K1 Max
               </h2>
-              <p className="text-xs text-slate-400">
-                Base estimada: <span className="font-mono text-slate-200">{baseHeightMm.toFixed(2)} mm</span> ·
-                Tapa base: <span className="font-mono text-slate-200">{capHeightMm.toFixed(2)} mm</span>
+              <p className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                Base {baseHeightMm.toFixed(2)} mm · Tapa {capHeightMm.toFixed(2)} mm
               </p>
             </div>
           </div>
@@ -300,61 +303,62 @@ export function ToleranceModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100 cursor-pointer"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-[#F4F4F5] cursor-pointer"
             aria-label="Cerrar modal de tolerancias"
+            data-testid="close-tolerance-modal"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
-          {/* Presets bar */}
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5">
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-200">
-                Presets guardados en este navegador
+          {/* Presets */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                Presets guardados
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => onTolerancesChange({ ...DEFAULT_TOLERANCES })}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.07] hover:text-[#F4F4F5] cursor-pointer"
                 >
                   <RotateCcw className="h-3 w-3" />
-                  Restaurar defaults
+                  Defaults
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowSaveForm((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 transition-colors hover:bg-sky-500/25 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#FF5C28]/40 bg-[#FF5C28]/12 px-2.5 py-1 text-[11px] font-medium text-[#FF5C28] transition-colors hover:bg-[#FF5C28]/20 cursor-pointer"
                 >
                   <Plus className="h-3 w-3" />
-                  Guardar preset
+                  Nuevo preset
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5">
               {presets.map((preset) => {
                 const isActive = preset.id === activePresetId;
                 return (
                   <div
                     key={preset.id}
-                    className={`group flex items-center rounded-lg border transition-colors ${
+                    className={`flex items-center rounded-lg border transition-colors ${
                       isActive
-                        ? 'border-sky-400/70 bg-sky-500/15 text-sky-200'
-                        : 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                        ? 'border-[#FF5C28]/60 bg-[#FF5C28]/12 text-[#F4F4F5]'
+                        : 'border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.06]'
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => onSelectPreset(preset)}
-                      className="px-3 py-1.5 text-left text-xs font-medium cursor-pointer"
+                      className="px-2.5 py-1.5 text-left text-[11px] font-medium cursor-pointer"
                       title={preset.description}
                     >
                       <span>{preset.name}</span>
-                      <span className="ml-2 font-mono text-[10px] opacity-70 tabular-nums">
+                      <span className="ml-2 font-mono text-[10px] text-zinc-400 tabular-nums">
                         {preset.tolerances.socketSizeMm.toFixed(2)}/{preset.tolerances.stemCrossWidthMm.toFixed(2)}
                       </span>
                     </button>
@@ -362,11 +366,11 @@ export function ToleranceModal({
                       <button
                         type="button"
                         onClick={() => onDeletePreset(preset.id)}
-                        className="border-l border-slate-700/70 px-2 py-1.5 text-slate-400 transition-colors hover:text-rose-400 cursor-pointer"
+                        className="border-l border-white/[0.08] px-2 py-1.5 text-zinc-500 transition-colors hover:text-rose-400 cursor-pointer"
                         title={`Eliminar preset "${preset.name}"`}
                         aria-label={`Eliminar preset ${preset.name}`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3 w-3" />
                       </button>
                     )}
                   </div>
@@ -375,34 +379,34 @@ export function ToleranceModal({
             </div>
 
             {activePreset && (
-              <p className="mt-2 text-[11px] text-slate-400">{activePreset.description}</p>
+              <p className="text-[11px] text-zinc-500">{activePreset.description}</p>
             )}
 
             {showSaveForm && (
               <form
                 onSubmit={handleSavePreset}
-                className="mt-3 grid grid-cols-1 gap-2 rounded-lg border border-sky-500/30 bg-slate-950/80 p-3 sm:grid-cols-[1fr_1fr_auto]"
+                className="grid grid-cols-1 gap-2 border-t border-white/[0.06] pt-3 sm:grid-cols-[1fr_1fr_auto]"
               >
                 <input
                   type="text"
                   value={newPresetName}
                   onChange={(e) => setNewPresetName(e.target.value)}
-                  placeholder="Nombre (ej. PLA Silk · Temu Lote B)"
+                  placeholder="Nombre (ej. PLA Silk · Lote B)"
                   maxLength={48}
                   required
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  className="rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs text-[#F4F4F5] placeholder:text-zinc-500 focus:border-[#FF5C28] focus:outline-none"
                 />
                 <input
                   type="text"
                   value={newPresetDesc}
                   onChange={(e) => setNewPresetDesc(e.target.value)}
-                  placeholder="Nota breve opcional"
+                  placeholder="Nota opcional"
                   maxLength={80}
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  className="rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-xs text-[#F4F4F5] placeholder:text-zinc-500 focus:border-[#FF5C28] focus:outline-none"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#FF5C28] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#FF6F42] cursor-pointer"
                 >
                   <Save className="h-3.5 w-3.5" />
                   Guardar
@@ -417,20 +421,21 @@ export function ToleranceModal({
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-slate-950/70 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] px-5 py-3.5">
           <button
             type="button"
+            data-testid="modal-export-tolerance-test"
             onClick={onExportToleranceTest}
-            className="inline-flex items-center gap-2 rounded-xl border border-amber-400/50 bg-amber-400/15 px-4 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/25 cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] cursor-pointer"
           >
-            <Download className="h-4 w-4" />
+            <Download className="h-3.5 w-3.5 text-[#FF5C28]" />
             Exportar Test de Tolerancia (8 min)
           </button>
 
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl bg-sky-500 px-5 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 cursor-pointer"
+            className="rounded-lg bg-[#FF5C28] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#FF6F42] cursor-pointer"
           >
             Aplicar y cerrar
           </button>

@@ -5,7 +5,7 @@ import type { SwitchTolerances } from '../types/clicker';
 /** Offset (mm) from the top of the mounting plate to the top of the MX upper housing. */
 export const SWITCH_HOUSING_TOP_OFFSET_MM = 6.6;
 /** Offset (mm) from the top of the mounting plate to the tip of the MX '+' stem at rest. */
-export const SWITCH_STEM_TOP_OFFSET_MM = 10.4;
+export const SWITCH_STEM_TOP_OFFSET_MM = 10.6;
 /** Maximum real travel of a Cherry MX Blue switch (mm). */
 export const SWITCH_MAX_TRAVEL_MM = 4.0;
 
@@ -36,12 +36,46 @@ export function SwitchPreview3D({
   const isTransparent = opacity < 0.999;
 
   const upperHousingGeo = useMemo(() => {
-    // Trapezoidal tapered upper housing from Z = 1.0 mm to Z = 6.6 mm (Z-up)
-    const geo = new THREE.CylinderGeometry(7.6, 10.6, 5.6, 4, 1);
+    // Narrow rectangular tapered upper housing from Z = 2.6 mm (11.0 x 10.6 mm) to Z = 6.6 mm (9.4 x 7.6 mm)
+    // so it travels cleanly inside the 12.6 x 12.6 x 4.6 mm hidden cap pocket without collision.
+    const geo = new THREE.CylinderGeometry(1, 1, 4.0, 4, 1);
     geo.rotateY(Math.PI / 4);
     geo.rotateX(Math.PI / 2);
-    // Shift so base sits at Z = UPPER_FLANGE_HEIGHT_MM (1.0 mm)
-    geo.translate(0, 0, UPPER_FLANGE_HEIGHT_MM + 2.8);
+    const pos = geo.getAttribute('position');
+    const sqrt2 = Math.SQRT2;
+    for (let i = 0; i < pos.count; i++) {
+      const z = pos.getZ(i);
+      const isTop = z > 0;
+      const halfW = (isTop ? 9.4 : 11.0) / 2;
+      const halfD = (isTop ? 7.6 : 10.6) / 2;
+      pos.setX(i, pos.getX(i) * halfW * sqrt2);
+      pos.setY(i, pos.getY(i) * halfD * sqrt2);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
+    // Shift so tapered upper section spans Z = 2.6 mm to Z = 6.6 mm
+    geo.translate(0, 0, 2.6 + 2.0);
+    return geo;
+  }, []);
+
+  const upperShoulderGeo = useMemo(() => {
+    // Wider lower skirt between the flange (Z = 1.0) and Z = 2.6 (stays inside the base pocket)
+    const geo = new THREE.CylinderGeometry(1, 1, 1.6, 4, 1);
+    geo.rotateY(Math.PI / 4);
+    geo.rotateX(Math.PI / 2);
+    const pos = geo.getAttribute('position');
+    const sqrt2 = Math.SQRT2;
+    for (let i = 0; i < pos.count; i++) {
+      const z = pos.getZ(i);
+      const isTop = z > 0;
+      const halfW = (isTop ? 11.2 : 14.0) / 2;
+      const halfD = (isTop ? 10.8 : 13.8) / 2;
+      pos.setX(i, pos.getX(i) * halfW * sqrt2);
+      pos.setY(i, pos.getY(i) * halfD * sqrt2);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
+    geo.translate(0, 0, UPPER_FLANGE_HEIGHT_MM + 0.8);
     return geo;
   }, []);
 
@@ -63,9 +97,10 @@ export function SwitchPreview3D({
   useEffect(() => {
     return () => {
       upperHousingGeo.dispose();
+      upperShoulderGeo.dispose();
       springGeo.dispose();
     };
-  }, [upperHousingGeo, springGeo]);
+  }, [upperHousingGeo, upperShoulderGeo, springGeo]);
 
   // Materials recreated only when clipping/opacity/side change cleanly
   const materials = useMemo(() => {
@@ -191,7 +226,7 @@ export function SwitchPreview3D({
   // Fit stem cross slightly smaller than socket tolerance for clear visual clearance
   const crossArmLen = Math.max(3.6, Math.min(4.1, tolerances.stemCrossLengthMm - 0.15));
   const crossArmThick = Math.max(1.0, Math.min(1.25, tolerances.stemCrossWidthMm - 0.18));
-  const crossHeight = 3.8;
+  const crossHeight = 4.0;
   const plateLipZ = -tolerances.plateThicknessMm;
   const springScaleZ = Math.max(0.32, (4.6 - clampedPress * 0.65) / 4.6);
 
@@ -300,7 +335,8 @@ export function SwitchPreview3D({
         )),
       )}
 
-      {/* Tapered translucent upper shell */}
+      {/* Tapered translucent upper shell (skirt in base pocket + narrow upper pyramid) */}
+      <mesh geometry={upperShoulderGeo} material={materials.upperHousing} receiveShadow />
       <mesh geometry={upperHousingGeo} material={materials.upperHousing} receiveShadow />
 
       {/* Top guide rim */}

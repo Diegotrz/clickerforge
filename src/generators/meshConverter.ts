@@ -17,10 +17,14 @@ import {
   validateGeometry,
 } from '../cad/csgOps';
 import {
+  CAP_ROOF_THICKNESS_MM,
+  HIDDEN_CAP_POCKET_DEPTH_MM,
+  HIDDEN_CAP_POCKET_SIZE_MM,
   SWITCH_CHAMBER_EXTRA_MM,
   attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
+  buildMxHiddenCapFromOuterSolid,
   buildMxSolidCapFromOuterSolid,
   createRoundedRectShape,
   extrudeShapeZ,
@@ -237,10 +241,54 @@ export function computeMeshTransformSummary(
   // Requisitos mínimos físicos del switch MX
   const isHiddenStyle = config.switchStyle === 'hidden';
   const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
+  const minCapPocketSpanMm = HIDDEN_CAP_POCKET_SIZE_MM + 3.6;
   const minLowerHeightMm = isHiddenStyle
     ? getHiddenBaseHeightMm(tolerances)
     : getBaseHeightMm(tolerances);
-  const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
+  const minUpperHeightMm =
+    config.convertMode === 'split' && isHiddenStyle
+      ? HIDDEN_CAP_POCKET_DEPTH_MM + CAP_ROOF_THICKNESS_MM
+      : tolerances.stemDepthMm + 2.5;
+
+  const measureBandSpanAtZ = (rawCenterZ: number, rawHalfBand: number): { w: number; d: number } | null => {
+    const zLo = rawCenterZ - rawHalfBand;
+    const zHi = rawCenterZ + rawHalfBand;
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < vertexCount; i += sampleStride) {
+      let lx: number, ly: number, lz: number;
+      if (isFastF32) {
+        const b = i * 3;
+        lx = (arr as Float32Array)[b];
+        ly = (arr as Float32Array)[b + 1];
+        lz = (arr as Float32Array)[b + 2];
+      } else {
+        lx = posAttr.getX(i);
+        ly = posAttr.getY(i);
+        lz = posAttr.getZ(i);
+      }
+      if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(lz)) continue;
+      const rz = m2 * lx + m6 * ly + m10 * lz;
+      if (rz >= zLo && rz <= zHi) {
+        xs.push(m0 * lx + m4 * ly + m8 * lz);
+        ys.push(m1 * lx + m5 * ly + m9 * lz);
+      }
+    }
+    if (xs.length < 6) return null;
+    const sX = Float32Array.from(xs).sort();
+    const sY = Float32Array.from(ys).sort();
+    const useP = sX.length >= 64;
+    const lxMin = useP ? getSortedPercentile(sX, 0.02) : sX[0];
+    const lxMax = useP ? getSortedPercentile(sX, 0.98) : sX[sX.length - 1];
+    const lyMin = useP ? getSortedPercentile(sY, 0.02) : sY[0];
+    const lyMax = useP ? getSortedPercentile(sY, 0.98) : sY[sY.length - 1];
+    const spanX = Math.max(1e-3, lxMax - lxMin);
+    const spanY = Math.max(1e-3, lyMax - lyMin);
+    return {
+      w: Math.max(spanX * 0.15, 2 * Math.min(cx - lxMin, lxMax - cx)),
+      d: Math.max(spanY * 0.15, 2 * Math.min(cy - lyMin, lyMax - cy)),
+    };
+  };
 
   let scaleFactor: number;
   if (config.autoScaleToSwitch) {
@@ -250,12 +298,45 @@ export function computeMeshTransformSummary(
       const scaleLower = minLowerHeightMm / Math.max(rawH * cutRatio, 1e-3);
       const scaleUpper = minUpperHeightMm / Math.max(rawH * (1 - cutRatio), 1e-3);
       scaleFactor = Math.max(scaleX, scaleY, scaleLower, scaleUpper);
+
+      // Iteración de 2 pasos en modo 'hidden' para asegurar pared alrededor del bolsillo superior (cutZ + 4.6 mm)
+      if (isHiddenStyle) {
+        const rawCutZ = minZ + rawH * cutRatio;
+        for (let iter = 0; iter < 2; iter++) {
+          const upperRawZ = rawCutZ + HIDDEN_CAP_POCKET_DEPTH_MM / Math.max(scaleFactor, 1e-4);
+          const halfBand = Math.max(rawH * 0.05, 1.5 / Math.max(scaleFactor, 1e-4));
+          const upperBand = measureBandSpanAtZ(upperRawZ, halfBand);
+          if (!upperBand) break;
+          const reqScale = Math.max(
+            minCapPocketSpanMm / Math.max(upperBand.w, 1e-3),
+            minCapPocketSpanMm / Math.max(upperBand.d, 1e-3),
+          );
+          if (reqScale > scaleFactor + 1e-4) {
+            scaleFactor = reqScale;
+          } else {
+            break;
+          }
+        }
+      }
     } else {
       scaleFactor = Math.max(scaleX, scaleY, 28 / Math.max(rawW, rawD, 1e-3));
     }
   } else {
     const targetSizeMm = clamp(config.targetSizeMm || 36, 25, 85);
     scaleFactor = targetSizeMm / Math.max(rawW, rawD, 1e-3);
+  }
+
+  let hiddenUpperFits = true;
+  if (config.convertMode === 'split' && isHiddenStyle) {
+    const rawCutZ = minZ + rawH * cutRatio;
+    const upperRawZ = rawCutZ + HIDDEN_CAP_POCKET_DEPTH_MM / Math.max(scaleFactor, 1e-4);
+    const halfBand = Math.max(rawH * 0.05, 1.5 / Math.max(scaleFactor, 1e-4));
+    const upperBand = measureBandSpanAtZ(upperRawZ, halfBand);
+    if (upperBand) {
+      hiddenUpperFits =
+        upperBand.w * scaleFactor >= minCapPocketSpanMm - 0.15 &&
+        upperBand.d * scaleFactor >= minCapPocketSpanMm - 0.15;
+    }
   }
 
   const widthMm = rawW * scaleFactor;
@@ -284,7 +365,8 @@ export function computeMeshTransformSummary(
       ? sectionWidthMm >= minSwitchSpanMm - 0.15 &&
         sectionDepthMm >= minSwitchSpanMm - 0.15 &&
         lowerHeightMm >= minLowerHeightMm - 0.15 &&
-        upperHeightMm >= minUpperHeightMm - 0.15
+        upperHeightMm >= minUpperHeightMm - 0.15 &&
+        hiddenUpperFits
       : sectionWidthMm >= minSwitchSpanMm - 0.15 && sectionDepthMm >= minSwitchSpanMm - 0.15;
 
   return {
@@ -484,7 +566,10 @@ export function convertExternalMeshToClicker(
   const standardBaseHeightMm = getBaseHeightMm(tolerances);
   const capBaseHeightMm = getCapBaseHeightMm(tolerances);
   const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
-  const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
+  const minUpperHeightMm =
+    config.convertMode === 'split' && isHiddenStyle
+      ? HIDDEN_CAP_POCKET_DEPTH_MM + CAP_ROOF_THICKNESS_MM
+      : tolerances.stemDepthMm + 2.5;
 
   let baseGeometry: THREE.BufferGeometry;
   let capGeometry: THREE.BufferGeometry;
@@ -603,7 +688,10 @@ export function convertExternalMeshToClicker(
       }
     }
 
-    capGeometry = buildMxSolidCapFromOuterSolid(upperSolid, tolerances);
+    capGeometry =
+      config.switchStyle === 'hidden'
+        ? buildMxHiddenCapFromOuterSolid(upperSolid, tolerances)
+        : buildMxSolidCapFromOuterSolid(upperSolid, tolerances);
     upperSolid.dispose();
 
     // Limpiar islas flotantes de la figura antes de unir la argolla en la coronilla

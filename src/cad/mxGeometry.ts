@@ -5,8 +5,11 @@ import { csgSubtract, csgUnion, mergeGeometriesClean, normalizeGeometryForCSG } 
 export const BASE_FLOOR_THICKNESS_MM = 1.6;
 export const CAP_ROOF_THICKNESS_MM = 2.2;
 export const SWITCH_CHAMBER_EXTRA_MM = 0.8;
-export const HIDDEN_SWITCH_POCKET_DEPTH_MM = 6.6;
+export const HIDDEN_SWITCH_POCKET_DEPTH_MM = 2.6;
 export const HIDDEN_BASE_FLOOR_MM = 1.4;
+export const HIDDEN_CAP_POCKET_SIZE_MM = 12.6;
+export const HIDDEN_CAP_POCKET_DEPTH_MM = 4.6;
+export const HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM = 0.2;
 
 const SOCKET_OVERLAP_MM = 0.05;
 const SOCKET_TOP_PROTRUSION_MM = 2.0;
@@ -14,6 +17,8 @@ const KEYRING_WALL_OVERLAP_MM = 2.5;
 const KEYRING_MAX_HEIGHT_MM = 6.4;
 const CROSS_BOTTOM_OVERLAP_MM = 0.5;
 const STEM_ROOF_OVERLAP_MM = 0.2;
+const HIDDEN_CAP_STEM_ROOF_OVERLAP_MM = 0.25;
+const HIDDEN_CAP_POCKET_RADIUS_MM = 1.4;
 
 /**
  * Altura total de la base MX estándar: piso cerrado (1.6 mm) + cámara inferior + labio de anclaje.
@@ -24,9 +29,9 @@ export function getBaseHeightMm(tolerances: SwitchTolerances): number {
 }
 
 /**
- * Altura mínima total de la base MX para switch 100% oculto:
- * pozo superior (6.6 mm) + labio de anclaje (1.5 mm) + cámara inferior (9.5 mm) + piso (1.4 mm).
- * Default: 19.00 mm.
+ * Altura mínima total de la base MX para switch oculto al ras:
+ * pozo superior (2.6 mm) + labio de anclaje (1.5 mm) + cámara inferior (9.5 mm) + piso (1.4 mm).
+ * Default: 15.00 mm.
  */
 export function getHiddenBaseHeightMm(tolerances: SwitchTolerances): number {
   return (
@@ -171,8 +176,8 @@ export function createMxSocketCutoutGeometry(
 }
 
 /**
- * Sólido de recorte escalonado de 3 niveles para ocultar el switch MX 100% dentro de la base:
- * 1. Pozo superior recto `(socketSizeMm + 0.8)²` bajando 6.6 mm bajo el plano de corte.
+ * Sólido de recorte escalonado de 3 niveles para ocultar el switch MX al ras en la base:
+ * 1. Pozo superior recto `(socketSizeMm + 0.8)²` bajando `HIDDEN_SWITCH_POCKET_DEPTH_MM` (2.6 mm) bajo el plano de corte.
  * 2. Labio de anclaje `socketSizeMm²` con grosor `plateThicknessMm`.
  * 3. Cámara inferior `(socketSizeMm + 0.8)²` de profundidad `innerCavityDepthMm` para clips/pines.
  */
@@ -774,5 +779,125 @@ export function buildMxSolidCapFromOuterSolid(
   }
 
   const normalized = normalizeGeometryForCSG(carved);
+  return keyring ? attachCrownKeyringIfNeeded(normalized, keyring) : normalized;
+}
+
+/**
+ * Construye una tapa MX para modo `'hidden'` ("Oculto al ras"):
+ * - Apoya `outerCapSolid` en Z = 0.
+ * - Talla en la cara inferior un bolsillo compacto de `12.6 × 12.6 mm` y `4.6 mm` de profundidad
+ *   (esquinas redondeadas `r = 1.4 mm`, extendido `-0.5 mm` bajo Z = 0 para evitar coplanaridad).
+ * - Desde el techo de ese bolsillo (con `0.25 mm` de solape hasta `Z = 4.85 mm`) baja el vástago
+ *   cilíndrico (`stemOuterDiameterMm`, con collar cónico de refuerzo en el techo) hasta `Z = 0.2 mm`.
+ * - Sustrae la cruceta `+` (`stemCrossLengthMm × stemCrossWidthMm`, profundidad `4.0 mm` desde `Z = 0.2`
+ *   hasta `Z = 4.2 mm`) con chaflán/paso de entrada suave de `0.3 mm` en `Z = 0.2..0.6`.
+ * - Si se pasa `keyring` con `position: 'crown'`, integra la argolla vertical en la coronilla.
+ */
+export function buildMxHiddenCapFromOuterSolid(
+  outerCapSolid: THREE.BufferGeometry,
+  tolerances: SwitchTolerances,
+  keyring?: KeyringConfig,
+): THREE.BufferGeometry {
+  const solid = normalizeGeometryForCSG(outerCapSolid);
+  solid.computeBoundingBox();
+
+  if (solid.boundingBox && Math.abs(solid.boundingBox.min.z) > 1e-6) {
+    solid.translate(0, 0, -solid.boundingBox.min.z);
+    solid.computeBoundingBox();
+  }
+
+  const box = solid.boundingBox;
+  const outerH = box ? Math.max(4.0, box.max.z - box.min.z) : HIDDEN_CAP_POCKET_DEPTH_MM + CAP_ROOF_THICKNESS_MM;
+  const pocketDepth = Math.min(HIDDEN_CAP_POCKET_DEPTH_MM, Math.max(2.0, outerH - 1.2));
+
+  // Bolsillo inferior compacto con esquinas redondeadas r = 1.4 mm, extendido -0.5 mm bajo Z = 0
+  const pocketShape = createRoundedRectShape(
+    HIDDEN_CAP_POCKET_SIZE_MM,
+    HIDDEN_CAP_POCKET_SIZE_MM,
+    HIDDEN_CAP_POCKET_RADIUS_MM,
+  );
+  const pocketCutout = extrudeShapeZ(
+    pocketShape,
+    pocketDepth + CROSS_BOTTOM_OVERLAP_MM,
+    -CROSS_BOTTOM_OVERLAP_MM,
+  );
+
+  const shell = csgSubtract(solid, pocketCutout);
+  solid.dispose();
+  pocketCutout.dispose();
+
+  // Vástago cilíndrico desde Z = 0.2 mm hasta Z = pocketDepth + 0.25 mm (solape en el techo)
+  const stemBottomZ = HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM;
+  const stemTopZ = pocketDepth + HIDDEN_CAP_STEM_ROOF_OVERLAP_MM;
+  const postHeight = Math.max(1.0, stemTopZ - stemBottomZ);
+  const outerRadius = Math.max(2.0, tolerances.stemOuterDiameterMm / 2);
+
+  const post = new THREE.CylinderGeometry(outerRadius, outerRadius, postHeight, 36);
+  post.rotateX(Math.PI / 2);
+  post.translate(0, 0, stemBottomZ + postHeight / 2);
+
+  // Collar cónico de refuerzo en el techo (+Z = stemTopZ más ancho, bajando hacia outerRadius)
+  const collarHeight = Math.min(1.0, Math.max(0.5, postHeight * 0.24));
+  const collarRadiusTop = outerRadius + 0.9;
+  const collar = new THREE.CylinderGeometry(collarRadiusTop, outerRadius, collarHeight, 36);
+  collar.rotateX(Math.PI / 2);
+  collar.translate(0, 0, stemTopZ - collarHeight / 2);
+
+  const solidStem = csgUnion(post, collar);
+  post.dispose();
+  collar.dispose();
+
+  // Cruceta (+) desde Z = 0.2 hasta Z = 4.2 (4.0 mm), extendida bajo 0.2 para evitar coplanaridad
+  const crossZMin = stemBottomZ - CROSS_BOTTOM_OVERLAP_MM;
+  const crossZMax = Math.min(pocketDepth - 0.2, stemBottomZ + tolerances.stemDepthMm);
+
+  const armH = createCenteredBoxZ(
+    tolerances.stemCrossLengthMm,
+    tolerances.stemCrossWidthMm,
+    crossZMin,
+    crossZMax,
+  );
+  const armV = createCenteredBoxZ(
+    tolerances.stemCrossWidthMm,
+    tolerances.stemCrossLengthMm,
+    crossZMin,
+    crossZMax,
+  );
+
+  // Paso de entrada suave de 0.3 mm en Z = 0.2..0.6
+  const chamferExtra = 0.3;
+  const leadH = createCenteredBoxZ(
+    tolerances.stemCrossLengthMm + chamferExtra * 2,
+    tolerances.stemCrossWidthMm + chamferExtra * 2,
+    crossZMin,
+    stemBottomZ + 0.4,
+  );
+  const leadV = createCenteredBoxZ(
+    tolerances.stemCrossWidthMm + chamferExtra * 2,
+    tolerances.stemCrossLengthMm + chamferExtra * 2,
+    crossZMin,
+    stemBottomZ + 0.4,
+  );
+
+  const crossCutout = mergeGeometriesClean([armH, armV, leadH, leadV]);
+  armH.dispose();
+  armV.dispose();
+  leadH.dispose();
+  leadV.dispose();
+
+  const stemWithCross = csgSubtract(solidStem, crossCutout);
+  solidStem.dispose();
+  crossCutout.dispose();
+
+  const finalCap = csgUnion(shell, stemWithCross);
+  shell.dispose();
+  stemWithCross.dispose();
+
+  finalCap.computeBoundingBox();
+  if (finalCap.boundingBox && Math.abs(finalCap.boundingBox.min.z) > 1e-5) {
+    finalCap.translate(0, 0, -finalCap.boundingBox.min.z);
+  }
+
+  const normalized = normalizeGeometryForCSG(finalCap);
   return keyring ? attachCrownKeyringIfNeeded(normalized, keyring) : normalized;
 }

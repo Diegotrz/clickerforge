@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Layers, PauseCircle } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import type { ColorLayerSpec } from '../types/clicker';
 
 export interface ColorPauseGuideProps {
@@ -17,7 +17,7 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
 
   const buildSummaryText = () => {
     const lines: string[] = [
-      `ClickerForge 3D · Guía de Pausas M600 (OrcaSlicer)`,
+      `ClickerForge · Guía de Pausas M600 (OrcaSlicer)`,
       `Altura de capa: ${layerHeightMm.toFixed(2)} mm | Altura total tapa: ${totalHeightMm.toFixed(2)} mm`,
       `Cambios de filamento requeridos: ${pauseCount}`,
       ``,
@@ -49,139 +49,144 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
       document.body.removeChild(textarea);
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    window.setTimeout(() => setCopied(false), 1800);
   };
 
+  // Estado colapsado en una sola línea cuando hay 0 o 1 color
+  if (sortedLayers.length <= 1) {
+    const singleLayer = sortedLayers[0];
+    return (
+      <section
+        data-testid="color-pause-guide"
+        data-collapsed="true"
+        className="flex items-center justify-between gap-2 py-2"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {singleLayer && (
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+              style={{ backgroundColor: singleLayer.colorHex }}
+            />
+          )}
+          <span className="truncate text-[11px] font-medium text-zinc-400">
+            M600 · 1 color · sin pausas
+          </span>
+        </div>
+        <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+          {layerHeightMm.toFixed(2)} mm
+        </span>
+      </section>
+    );
+  }
+
   return (
-    <section className="cf-card rounded-xl p-3.5">
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/30">
-            <Layers className="h-3.5 w-3.5" />
-          </div>
-          <div>
-            <h2 className="text-xs font-semibold tracking-wide text-slate-100 uppercase">
-              Guía de Pausas M600
-            </h2>
-            <p className="text-[11px] text-slate-400 tabular-nums">
-              {sortedLayers.length} {sortedLayers.length === 1 ? 'color' : 'colores'} · capa{' '}
-              {layerHeightMm.toFixed(2)} mm
-            </p>
-          </div>
+    <section
+      data-testid="color-pause-guide"
+      data-collapsed="false"
+      className="space-y-2.5"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2">
+          <h2 className="text-[11px] font-semibold tracking-wider text-zinc-300 uppercase">
+            Pausas M600
+          </h2>
+          <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+            {sortedLayers.length} col · {layerHeightMm.toFixed(2)} mm
+          </span>
         </div>
 
         <button
           type="button"
+          data-testid="copy-m600-btn"
           onClick={handleCopy}
-          disabled={sortedLayers.length === 0}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
             copied
-              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-              : 'border-slate-700 bg-slate-800/80 text-slate-200 hover:border-amber-400/50 hover:text-amber-200'
+              ? 'bg-emerald-500/15 text-emerald-300'
+              : 'text-zinc-400 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
           }`}
-          title="Copiar lista de capas y pausas M600 para OrcaSlicer"
+          title="Copiar lista de capas M600 para OrcaSlicer"
+          aria-label="Copiar pausas M600"
         >
           {copied ? (
             <>
               <Check className="h-3 w-3" />
-              ¡Copiado!
+              Copiado
             </>
           ) : (
             <>
               <Copy className="h-3 w-3" />
-              Copiar pausas
+              Copiar
             </>
           )}
         </button>
       </div>
 
-      {sortedLayers.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-700/80 bg-slate-900/40 px-3 py-4 text-center text-xs text-slate-400">
-          Sin capas de color generadas todavía.
+      <div className="flex gap-2.5">
+        {/* Barra vertical proporcional minimalista */}
+        <div
+          className="flex w-1.5 shrink-0 flex-col-reverse overflow-hidden rounded-full bg-white/[0.06]"
+          aria-label="Pila visual proporcional de capas de filamento"
+        >
+          {sortedLayers.map((layer) => {
+            const thickness = Math.max(0.15, layer.zEndMm - layer.zStartMm);
+            const pct = totalHeightMm > 0 ? (thickness / totalHeightMm) * 100 : 100;
+            return (
+              <div
+                key={`${layer.layerIndex}-${layer.zStartMm}`}
+                className="w-full transition-all"
+                style={{
+                  height: `${Math.max(10, pct)}%`,
+                  minHeight: '8px',
+                  backgroundColor: layer.colorHex,
+                }}
+                title={`${layer.label}: ${layer.zStartMm.toFixed(2)}–${layer.zEndMm.toFixed(2)} mm`}
+              />
+            );
+          })}
         </div>
-      ) : (
-        <div className="flex gap-3">
-          {/* Pila vertical proporcional de filamento */}
-          <div
-            className="flex w-5 shrink-0 flex-col-reverse overflow-hidden rounded-md border border-slate-700/80 bg-slate-950"
-            aria-label="Pila visual proporcional de capas de filamento"
-          >
-            {sortedLayers.map((layer) => {
-              const thickness = Math.max(0.15, layer.zEndMm - layer.zStartMm);
-              const pct = totalHeightMm > 0 ? (thickness / totalHeightMm) * 100 : 100;
-              return (
-                <div
-                  key={`${layer.layerIndex}-${layer.zStartMm}`}
-                  className="w-full border-t border-slate-950/60 first:border-t-0 transition-all"
-                  style={{
-                    height: `${Math.max(10, pct)}%`,
-                    minHeight: '8px',
-                    backgroundColor: layer.colorHex,
-                  }}
-                  title={`${layer.label}: ${layer.zStartMm.toFixed(2)}–${layer.zEndMm.toFixed(2)} mm`}
-                />
-              );
-            })}
-          </div>
 
-          {/* Lista detallada (de arriba a abajo o en orden de impresión) */}
-          <ol className="flex-1 space-y-2">
-            {sortedLayers.map((layer, idx) => {
-              const isPause = idx > 0;
-              return (
-                <li
-                  key={`${layer.layerIndex}-${layer.label}-${layer.zStartMm}`}
-                  className={`rounded-lg border px-2.5 py-2 transition-colors ${
-                    isPause
-                      ? 'border-amber-400/25 bg-amber-500/[0.06]'
-                      : 'border-slate-700/70 bg-slate-900/60'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="h-3.5 w-3.5 shrink-0 rounded-sm border border-white/20 shadow-inner"
-                        style={{ backgroundColor: layer.colorHex }}
-                      />
-                      <span className="truncate text-xs font-medium text-slate-100">
-                        {layer.label}
-                      </span>
-                    </div>
-                    <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
-                      {layer.colorHex.toUpperCase()}
+        {/* Lista con divisores hairline */}
+        <ol className="flex-1 divide-y divide-white/[0.06]">
+          {sortedLayers.map((layer, idx) => {
+            const isPause = idx > 0;
+            return (
+              <li
+                key={`${layer.layerIndex}-${layer.label}-${layer.zStartMm}`}
+                className="flex items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+                    style={{ backgroundColor: layer.colorHex }}
+                  />
+                  <div className="min-w-0">
+                    <span className="block truncate text-[11px] font-medium text-[#F4F4F5]">
+                      {layer.label}
                     </span>
-                  </div>
-
-                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                    <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
                       {layer.zStartMm.toFixed(2)}–{layer.zEndMm.toFixed(2)} mm
                     </span>
-
-                    {isPause ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/35 tabular-nums">
-                        <PauseCircle className="h-2.5 w-2.5" />
-                        Pausa M600 · Capa {layer.pauseLayerNumber}
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300 ring-1 ring-slate-700">
-                        Color inicial · Capa 1
-                      </span>
-                    )}
                   </div>
-                </li>
-              );
-            })}
-          </ol>
-        </div>
-      )}
+                </div>
 
-      {pauseCount > 0 && (
-        <p className="mt-2.5 rounded-lg bg-slate-900/70 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-400">
-          En OrcaSlicer: vista previa → clic derecho en la barra derecha en cada{' '}
-          <span className="font-semibold text-amber-300">Capa N</span> →{' '}
-          <span className="text-slate-200">Añadir pausa (M600)</span>.
-        </p>
-      )}
+                {isPause ? (
+                  <span className="shrink-0 rounded-md bg-[#FF5C28]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#FF5C28] ring-1 ring-[#FF5C28]/30 tabular-nums">
+                    Capa {layer.pauseLayerNumber}
+                  </span>
+                ) : (
+                  <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                    Capa 1
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+
+      <p className="text-[10px] leading-snug text-zinc-500">
+        OrcaSlicer: clic derecho en cada <span className="text-zinc-300">Capa N</span> → Añadir pausa M600.
+      </p>
     </section>
   );
 }
