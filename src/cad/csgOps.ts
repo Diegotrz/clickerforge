@@ -21,6 +21,7 @@ function createEmptyNormalizedGeometry(): THREE.BufferGeometry {
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(0), 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(0), 2));
+  geo.userData.__csgNormalized = true;
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;
@@ -30,21 +31,62 @@ function isFinite3(x: number, y: number, z: number): boolean {
   return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z);
 }
 
+function isAlreadyNormalized(geometry: THREE.BufferGeometry): boolean {
+  if (geometry.userData?.__csgNormalized !== true || geometry.index !== null) {
+    return false;
+  }
+  const attrs = geometry.attributes;
+  const keys = Object.keys(attrs);
+  if (keys.length !== 3) return false;
+  const pos = attrs.position;
+  const norm = attrs.normal;
+  const uv = attrs.uv;
+  if (!pos || !norm || !uv) return false;
+  return (
+    pos.itemSize === 3 &&
+    norm.itemSize === 3 &&
+    uv.itemSize === 2 &&
+    pos.array instanceof Float32Array &&
+    norm.array instanceof Float32Array &&
+    uv.array instanceof Float32Array &&
+    pos.count === norm.count &&
+    pos.count === uv.count
+  );
+}
+
 /**
  * Normaliza cualquier BufferGeometry para uso seguro en three-bvh-csg:
- * - Clona la geometría (no muta la original).
- * - Convierte a no-indexada.
- * - Garantiza exactamente los atributos: position, normal y uv.
+ * - Fast-path si ya tiene `userData.__csgNormalized = true` (copia directa de TypedArrays).
+ * - Usa Float32Array pre-asignados para evitar pausas de Garbage Collector en mallas densas.
+ * - Convierte a no-indexada y garantiza exactamente: position, normal y uv.
  * - Elimina atributos extra (color, tangent, etc.) y grupos.
  * - Filtra triángulos con NaN/Infinity o área degenerada.
  * - Garantiza normales válidas y unitarias.
  */
 export function normalizeGeometryForCSG(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
-  const src = geometry.index ? geometry.toNonIndexed() : geometry.clone();
+  if (isAlreadyNormalized(geometry)) {
+    const pos = geometry.getAttribute('position');
+    const norm = geometry.getAttribute('normal');
+    const uv = geometry.getAttribute('uv');
+    const cloned = new THREE.BufferGeometry();
+    cloned.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos.array as Float32Array), 3));
+    cloned.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(norm.array as Float32Array), 3));
+    cloned.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uv.array as Float32Array), 2));
+    cloned.clearGroups();
+    cloned.userData.__csgNormalized = true;
+    if (geometry.boundingBox) cloned.boundingBox = geometry.boundingBox.clone();
+    else cloned.computeBoundingBox();
+    if (geometry.boundingSphere) cloned.boundingSphere = geometry.boundingSphere.clone();
+    else cloned.computeBoundingSphere();
+    return cloned;
+  }
+
+  const src = geometry.index ? geometry.toNonIndexed() : geometry;
+  const shouldDisposeSrc = src !== geometry;
   const posAttr = src.getAttribute('position');
 
   if (!posAttr || posAttr.count < 3) {
-    src.dispose();
+    if (shouldDisposeSrc) src.dispose();
     return createEmptyNormalizedGeometry();
   }
 
@@ -53,87 +95,188 @@ export function normalizeGeometryForCSG(geometry: THREE.BufferGeometry): THREE.B
   const hasValidNormal = Boolean(rawNormal && rawNormal.itemSize >= 3 && rawNormal.count >= posAttr.count);
   const hasValidUv = Boolean(rawUv && rawUv.itemSize >= 2 && rawUv.count >= posAttr.count);
 
-  const triTotal = Math.floor(posAttr.count / 3);
-  const positions: number[] = [];
-  const normals: number[] = [];
-  const uvs: number[] = [];
+  const posArray = posAttr.array;
+  const posIsFastF32 =
+    posArray instanceof Float32Array && posAttr.itemSize === 3 && !(posAttr instanceof THREE.InterleavedBufferAttribute);
+  const normArray = hasValidNormal && rawNormal ? rawNormal.array : null;
+  const normIsFastF32 = Boolean(
+    hasValidNormal &&
+      rawNormal &&
+      normArray instanceof Float32Array &&
+      rawNormal.itemSize === 3 &&
+      !(rawNormal instanceof THREE.InterleavedBufferAttribute)
+  );
+  const uvArray = hasValidUv && rawUv ? rawUv.array : null;
+  const uvIsFastF32 = Boolean(
+    hasValidUv &&
+      rawUv &&
+      uvArray instanceof Float32Array &&
+      rawUv.itemSize === 2 &&
+      !(rawUv instanceof THREE.InterleavedBufferAttribute)
+  );
 
-  const e1 = new THREE.Vector3();
-  const e2 = new THREE.Vector3();
-  const faceNormal = new THREE.Vector3();
+  const triTotal = Math.floor(posAttr.count / 3);
+  const posOut = new Float32Array(triTotal * 9);
+  const normOut = new Float32Array(triTotal * 9);
+  const uvOut = new Float32Array(triTotal * 6);
+  let writeTri = 0;
 
   for (let t = 0; t < triTotal; t++) {
     const i0 = t * 3;
     const i1 = i0 + 1;
     const i2 = i0 + 2;
 
-    const x0 = posAttr.getX(i0);
-    const y0 = posAttr.getY(i0);
-    const z0 = posAttr.getZ(i0);
+    let x0: number, y0: number, z0: number;
+    let x1: number, y1: number, z1: number;
+    let x2: number, y2: number, z2: number;
 
-    const x1 = posAttr.getX(i1);
-    const y1 = posAttr.getY(i1);
-    const z1 = posAttr.getZ(i1);
-
-    const x2 = posAttr.getX(i2);
-    const y2 = posAttr.getY(i2);
-    const z2 = posAttr.getZ(i2);
+    if (posIsFastF32) {
+      const pBase = i0 * 3;
+      const pa = posArray as Float32Array;
+      x0 = pa[pBase];
+      y0 = pa[pBase + 1];
+      z0 = pa[pBase + 2];
+      x1 = pa[pBase + 3];
+      y1 = pa[pBase + 4];
+      z1 = pa[pBase + 5];
+      x2 = pa[pBase + 6];
+      y2 = pa[pBase + 7];
+      z2 = pa[pBase + 8];
+    } else {
+      x0 = posAttr.getX(i0);
+      y0 = posAttr.getY(i0);
+      z0 = posAttr.getZ(i0);
+      x1 = posAttr.getX(i1);
+      y1 = posAttr.getY(i1);
+      z1 = posAttr.getZ(i1);
+      x2 = posAttr.getX(i2);
+      y2 = posAttr.getY(i2);
+      z2 = posAttr.getZ(i2);
+    }
 
     if (!isFinite3(x0, y0, z0) || !isFinite3(x1, y1, z1) || !isFinite3(x2, y2, z2)) {
       continue;
     }
 
-    e1.set(x1 - x0, y1 - y0, z1 - z0);
-    e2.set(x2 - x0, y2 - y0, z2 - z0);
-    faceNormal.crossVectors(e1, e2);
+    const e1x = x1 - x0;
+    const e1y = y1 - y0;
+    const e1z = z1 - z0;
+    const e2x = x2 - x0;
+    const e2y = y2 - y0;
+    const e2z = z2 - z0;
 
-    const areaSq = faceNormal.lengthSq();
+    const fx = e1y * e2z - e1z * e2y;
+    const fy = e1z * e2x - e1x * e2z;
+    const fz = e1x * e2y - e1y * e2x;
+
+    const areaSq = fx * fx + fy * fy + fz * fz;
     if (!Number.isFinite(areaSq) || areaSq <= DEGENERATE_AREA_SQ_EPS) {
       continue;
     }
-    faceNormal.divideScalar(Math.sqrt(areaSq));
+    const invArea = 1 / Math.sqrt(areaSq);
+    const fnx = fx * invArea;
+    const fny = fy * invArea;
+    const fnz = fz * invArea;
 
-    positions.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+    const pOut = writeTri * 9;
+    posOut[pOut] = x0;
+    posOut[pOut + 1] = y0;
+    posOut[pOut + 2] = z0;
+    posOut[pOut + 3] = x1;
+    posOut[pOut + 4] = y1;
+    posOut[pOut + 5] = z1;
+    posOut[pOut + 6] = x2;
+    posOut[pOut + 7] = y2;
+    posOut[pOut + 8] = z2;
 
-    const indices = [i0, i1, i2];
-    for (let k = 0; k < 3; k++) {
-      const idx = indices[k];
-      if (hasValidNormal && rawNormal) {
+    if (normIsFastF32) {
+      const na = normArray as Float32Array;
+      for (let k = 0; k < 3; k++) {
+        const s = (i0 + k) * 3;
+        const d = pOut + k * 3;
+        const nx = na[s];
+        const ny = na[s + 1];
+        const nz = na[s + 2];
+        const nLenSq = nx * nx + ny * ny + nz * nz;
+        if (isFinite3(nx, ny, nz) && nLenSq > ZERO_NORMAL_SQ_EPS) {
+          const invLen = 1 / Math.sqrt(nLenSq);
+          normOut[d] = nx * invLen;
+          normOut[d + 1] = ny * invLen;
+          normOut[d + 2] = nz * invLen;
+        } else {
+          normOut[d] = fnx;
+          normOut[d + 1] = fny;
+          normOut[d + 2] = fnz;
+        }
+      }
+    } else if (hasValidNormal && rawNormal) {
+      for (let k = 0; k < 3; k++) {
+        const idx = i0 + k;
+        const d = pOut + k * 3;
         const nx = rawNormal.getX(idx);
         const ny = rawNormal.getY(idx);
         const nz = rawNormal.getZ(idx);
         const nLenSq = nx * nx + ny * ny + nz * nz;
         if (isFinite3(nx, ny, nz) && nLenSq > ZERO_NORMAL_SQ_EPS) {
           const invLen = 1 / Math.sqrt(nLenSq);
-          normals.push(nx * invLen, ny * invLen, nz * invLen);
+          normOut[d] = nx * invLen;
+          normOut[d + 1] = ny * invLen;
+          normOut[d + 2] = nz * invLen;
         } else {
-          normals.push(faceNormal.x, faceNormal.y, faceNormal.z);
+          normOut[d] = fnx;
+          normOut[d + 1] = fny;
+          normOut[d + 2] = fnz;
         }
-      } else {
-        normals.push(faceNormal.x, faceNormal.y, faceNormal.z);
       }
+    } else {
+      normOut[pOut] = fnx;
+      normOut[pOut + 1] = fny;
+      normOut[pOut + 2] = fnz;
+      normOut[pOut + 3] = fnx;
+      normOut[pOut + 4] = fny;
+      normOut[pOut + 5] = fnz;
+      normOut[pOut + 6] = fnx;
+      normOut[pOut + 7] = fny;
+      normOut[pOut + 8] = fnz;
+    }
 
-      if (hasValidUv && rawUv) {
+    const uOut = writeTri * 6;
+    if (uvIsFastF32) {
+      const ua = uvArray as Float32Array;
+      const sBase = i0 * 2;
+      for (let k = 0; k < 6; k++) {
+        const val = ua[sBase + k];
+        uvOut[uOut + k] = Number.isFinite(val) ? val : 0;
+      }
+    } else if (hasValidUv && rawUv) {
+      for (let k = 0; k < 3; k++) {
+        const idx = i0 + k;
         const u = rawUv.getX(idx);
         const v = rawUv.getY(idx);
-        uvs.push(Number.isFinite(u) ? u : 0, Number.isFinite(v) ? v : 0);
-      } else {
-        uvs.push(0, 0);
+        uvOut[uOut + k * 2] = Number.isFinite(u) ? u : 0;
+        uvOut[uOut + k * 2 + 1] = Number.isFinite(v) ? v : 0;
       }
     }
+
+    writeTri++;
   }
 
-  src.dispose();
+  if (shouldDisposeSrc) src.dispose();
 
-  if (positions.length === 0) {
+  if (writeTri === 0) {
     return createEmptyNormalizedGeometry();
   }
 
+  const finalPos = writeTri === triTotal ? posOut : posOut.slice(0, writeTri * 9);
+  const finalNorm = writeTri === triTotal ? normOut : normOut.slice(0, writeTri * 9);
+  const finalUv = writeTri === triTotal ? uvOut : uvOut.slice(0, writeTri * 6);
+
   const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
-  out.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(normals), 3));
-  out.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
+  out.setAttribute('position', new THREE.BufferAttribute(finalPos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(finalNorm, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(finalUv, 2));
   out.clearGroups();
+  out.userData.__csgNormalized = true;
   out.computeBoundingBox();
   out.computeBoundingSphere();
 
@@ -278,11 +421,15 @@ export function computeMeshVolumeMm3(geometry: THREE.BufferGeometry): number {
   return volume6 / 6;
 }
 
-function getTriangleCount(geometry: THREE.BufferGeometry): number {
+export function getGeometryTriangleCount(geometry: THREE.BufferGeometry): number {
   const pos = geometry.getAttribute('position');
   if (!pos) return 0;
   const idx = geometry.getIndex();
   return Math.floor((idx ? idx.count : pos.count) / 3);
+}
+
+function getTriangleCount(geometry: THREE.BufferGeometry): number {
+  return getGeometryTriangleCount(geometry);
 }
 
 function runCSG(

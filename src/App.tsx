@@ -19,7 +19,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  estimatePrintMetrics,
   exportClickerZipPack,
   exportGeometryToBinarySTL,
   triggerBrowserDownload,
@@ -34,17 +33,17 @@ import {
 } from './components/ToleranceModal';
 import { Viewport3D } from './components/Viewport3D';
 import {
-  buildImage25DClickerFromGrid,
   createSampleHeightGrid,
   decodeImageFileToHeightGrid,
   type HeightGrid,
 } from './generators/image25d';
 import {
-  convertExternalMeshToClicker,
+  computeMeshTransformSummary,
   createSampleExternalMesh,
   parseUploadedMeshFile,
 } from './generators/meshConverter';
-import { TEMPLATE_CATALOG, buildTemplateClicker } from './generators/templates';
+import { TEMPLATE_CATALOG } from './generators/templates';
+import { CsgWorkerClient } from './workers/csgWorkerClient';
 import {
   DEFAULT_KEYRING,
   DEFAULT_TOLERANCES,
@@ -91,14 +90,30 @@ const INITIAL_IMAGE_CONFIG: Image25DConfig = {
 
 const INITIAL_MESH_CONFIG: Mesh3DConfig = {
   fileName: 'figura-demo.stl',
-  targetSizeMm: 32,
+  autoScaleToSwitch: true,
+  targetSizeMm: 36,
   convertMode: 'split',
   cutRatio: 0.48,
+  rotateXDeg: 0,
+  rotateYDeg: 0,
   rotateZDeg: 0,
+  switchOffsetXMm: 0,
+  switchOffsetYMm: 0,
+  addReinforcementPedestal: false,
   yUpToZUp: true,
   baseColorHex: '#334155',
   capColorHex: '#38bdf8',
 };
+
+interface BuiltColorMeta {
+  mode: ClickerMode;
+  primary: string;
+  accent: string;
+  detail: string;
+  base: string;
+  cap: string;
+  layerColors: [string, string, string, string];
+}
 
 function sanitizeSlug(raw: string): string {
   return (
@@ -135,6 +150,8 @@ export function App() {
   const [templateConfig, setTemplateConfig] = useState<TemplateConfig>(INITIAL_TEMPLATE_CONFIG);
   const [imageConfig, setImageConfig] = useState<Image25DConfig>(INITIAL_IMAGE_CONFIG);
   const [meshConfig, setMeshConfig] = useState<Mesh3DConfig>(INITIAL_MESH_CONFIG);
+  const [committedMeshConfig, setCommittedMeshConfig] = useState<Mesh3DConfig>(INITIAL_MESH_CONFIG);
+  const [isMeshDragging, setIsMeshDragging] = useState(false);
   const [keyring, setKeyring] = useState<KeyringConfig>(DEFAULT_KEYRING);
 
   const [presets, setPresets] = useState<TolerancePreset[]>(() => loadTolerancePresets());
@@ -161,10 +178,12 @@ export function App() {
   const [sourceMesh, setSourceMesh] = useState<THREE.BufferGeometry>(() =>
     createSampleExternalMesh()
   );
+  const [meshKey, setMeshKey] = useState<string>('sample-demo-0');
   const [isLoadingMesh, setIsLoadingMesh] = useState(false);
 
-  // Resultado CSG actual
-  const [buildResult, setBuildResult] = useState<ClickerBuildResult | null>(null);
+  // Resultado CSG crudo del Web Worker + snapshot de colores con que se construyó
+  const [rawBuildResult, setRawBuildResult] = useState<ClickerBuildResult | null>(null);
+  const [builtColorMeta, setBuiltColorMeta] = useState<BuiltColorMeta | null>(null);
   const [isBuilding, setIsBuilding] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [dismissedWarningsKey, setDismissedWarningsKey] = useState<string>('');
@@ -172,9 +191,37 @@ export function App() {
   const [toast, setToast] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
 
   const currentResultRef = useRef<ClickerBuildResult | null>(null);
+  const workerClientRef = useRef<CsgWorkerClient | null>(null);
+  const pendingColorMetaRef = useRef<BuiltColorMeta | null>(null);
+  const meshCommitTimerRef = useRef<number | null>(null);
+  const meshConfigRef = useRef<Mesh3DConfig>(meshConfig);
   const sourceMeshRef = useRef<THREE.BufferGeometry | null>(sourceMesh);
   const imagePreviewRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const meshCounterRef = useRef<number>(1);
+  meshConfigRef.current = meshConfig;
+
+  const liveColorMetaRef = useRef<BuiltColorMeta>({
+    mode,
+    primary: templateConfig.primaryCapColorHex,
+    accent: templateConfig.accentColorHex,
+    detail: templateConfig.detailColorHex,
+    base: meshConfig.baseColorHex,
+    cap: meshConfig.capColorHex,
+    layerColors: imageConfig.layerColors,
+  });
+  liveColorMetaRef.current = {
+    mode,
+    primary: templateConfig.primaryCapColorHex,
+    accent: templateConfig.accentColorHex,
+    detail: templateConfig.detailColorHex,
+    base: meshConfig.baseColorHex,
+    cap: meshConfig.capColorHex,
+    layerColors: imageConfig.layerColors,
+  };
+
+  const liveInfillRef = useRef<number>(costConfig.infillFactor);
+  liveInfillRef.current = costConfig.infillFactor;
 
   const showToast = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setToast({ text, tone });
@@ -182,9 +229,28 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Limpieza al desmontar
+  // Instanciar Web Worker CSG y limpiar al desmontar
   useEffect(() => {
+    const client = new CsgWorkerClient({
+      onResult: (nextResult) => {
+        const prevResult = currentResultRef.current;
+        currentResultRef.current = nextResult;
+        setRawBuildResult(nextResult);
+        setBuiltColorMeta(pendingColorMetaRef.current);
+        setErrorMessage(null);
+        setIsBuilding(false);
+        window.setTimeout(() => disposeResult(prevResult), 0);
+      },
+      onError: (msg) => {
+        setErrorMessage(`Error al construir el modelo 3D: ${msg}`);
+        setIsBuilding(false);
+      },
+    });
+    workerClientRef.current = client;
+
     return () => {
+      client.dispose();
+      workerClientRef.current = null;
       disposeResult(currentResultRef.current);
       currentResultRef.current = null;
       sourceMeshRef.current?.dispose();
@@ -193,6 +259,7 @@ export function App() {
         URL.revokeObjectURL(imagePreviewRef.current);
         imagePreviewRef.current = null;
       }
+      if (meshCommitTimerRef.current) window.clearTimeout(meshCommitTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, []);
@@ -229,62 +296,118 @@ export function App() {
     return match ? match.name : 'Ajuste personalizado';
   }, [presets, activePresetId]);
 
-  // Reconstrucción CSG con debounce suave (180 ms) y disposal de geometrías anteriores
+  // Resumen de transformación 60 FPS en CPU (sin clonar geometría ni ejecutar CSG)
+  const meshTransformSummary = useMemo(() => {
+    if (mode !== 'mesh3d') return null;
+    return computeMeshTransformSummary(sourceMesh, meshConfig, tolerances);
+  }, [
+    mode,
+    sourceMesh,
+    meshConfig.autoScaleToSwitch,
+    meshConfig.targetSizeMm,
+    meshConfig.convertMode,
+    meshConfig.cutRatio,
+    meshConfig.rotateXDeg,
+    meshConfig.rotateYDeg,
+    meshConfig.rotateZDeg,
+    meshConfig.switchOffsetXMm,
+    meshConfig.switchOffsetYMm,
+    meshConfig.yUpToZUp,
+    tolerances,
+  ]);
+
+  // ¿El usuario está modificando parámetros 3D pendientes de confirmar en el worker?
+  const hasPendingMeshCommit =
+    mode === 'mesh3d' &&
+    (meshConfig.autoScaleToSwitch !== committedMeshConfig.autoScaleToSwitch ||
+      meshConfig.targetSizeMm !== committedMeshConfig.targetSizeMm ||
+      meshConfig.convertMode !== committedMeshConfig.convertMode ||
+      meshConfig.cutRatio !== committedMeshConfig.cutRatio ||
+      meshConfig.rotateXDeg !== committedMeshConfig.rotateXDeg ||
+      meshConfig.rotateYDeg !== committedMeshConfig.rotateYDeg ||
+      meshConfig.rotateZDeg !== committedMeshConfig.rotateZDeg ||
+      meshConfig.switchOffsetXMm !== committedMeshConfig.switchOffsetXMm ||
+      meshConfig.switchOffsetYMm !== committedMeshConfig.switchOffsetYMm ||
+      meshConfig.addReinforcementPedestal !== committedMeshConfig.addReinforcementPedestal ||
+      meshConfig.yUpToZUp !== committedMeshConfig.yUpToZUp);
+
+  const meshLivePreview = useMemo(() => {
+    if (mode !== 'mesh3d' || !meshTransformSummary) return null;
+    return {
+      active: isMeshDragging || hasPendingMeshCommit,
+      sourceGeometry: sourceMesh,
+      config: meshConfig,
+      summary: meshTransformSummary,
+    };
+  }, [mode, isMeshDragging, hasPendingMeshCommit, sourceMesh, meshConfig, meshTransformSummary]);
+
+  // Reconstrucción CSG en Web Worker (sin depender de colores ni infillFactor)
   useEffect(() => {
+    const client = workerClientRef.current;
+    if (!client) return;
+
     let cancelled = false;
-    setIsBuilding(true);
+    const debounceMs = mode === 'mesh3d' ? 80 : 120;
 
     const timer = window.setTimeout(() => {
       if (cancelled) return;
-      try {
-        let nextResult: ClickerBuildResult;
-        if (mode === 'template') {
-          nextResult = buildTemplateClicker(
-            templateConfig,
-            tolerances,
-            keyring,
-            costConfig.infillFactor
-          );
-        } else if (mode === 'image25d') {
-          nextResult = buildImage25DClickerFromGrid(
-            heightGrid,
-            imageConfig,
-            tolerances,
-            keyring,
-            costConfig.infillFactor
-          );
-        } else {
-          nextResult = convertExternalMeshToClicker(
-            sourceMesh,
-            meshConfig,
-            tolerances,
-            keyring,
-            costConfig.infillFactor
-          );
-        }
+      const colorMeta = { ...liveColorMetaRef.current };
+      pendingColorMetaRef.current = colorMeta;
+      setIsBuilding(true);
 
-        if (cancelled) {
-          disposeResult(nextResult);
-          return;
-        }
-
-        const prevResult = currentResultRef.current;
-        currentResultRef.current = nextResult;
-        setBuildResult(nextResult);
-        setErrorMessage(null);
-        // Liberar geometría anterior tras reemplazar estado
-        window.setTimeout(() => disposeResult(prevResult), 0);
-      } catch (err) {
-        if (cancelled) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'No se pudo generar la geometría CSG con los parámetros actuales.';
-        setErrorMessage(`Error al construir el modelo 3D: ${msg}`);
-      } finally {
-        if (!cancelled) setIsBuilding(false);
+      if (mode === 'template') {
+        client.submit({
+          mode: 'template',
+          tolerances,
+          keyring,
+          infillFactor: liveInfillRef.current,
+          templateConfig: {
+            templateId: templateConfig.templateId,
+            scaleMm: templateConfig.scaleMm,
+            reliefHeightMm: templateConfig.reliefHeightMm,
+            initialsText: templateConfig.initialsText,
+            initialsShape: templateConfig.initialsShape,
+            baseColorHex: colorMeta.base,
+            primaryCapColorHex: colorMeta.primary,
+            accentColorHex: colorMeta.accent,
+            detailColorHex: colorMeta.detail,
+          },
+        });
+      } else if (mode === 'image25d') {
+        client.submit({
+          mode: 'image25d',
+          tolerances,
+          keyring,
+          infillFactor: liveInfillRef.current,
+          heightGrid,
+          imageConfig: {
+            fileName: imageConfig.fileName,
+            levels: imageConfig.levels,
+            thresholdBias: imageConfig.thresholdBias,
+            invertRelief: imageConfig.invertRelief,
+            sizeMm: imageConfig.sizeMm,
+            resolution: imageConfig.resolution,
+            reliefHeightMm: imageConfig.reliefHeightMm,
+            baseColorHex: colorMeta.base,
+            layerColors: colorMeta.layerColors,
+          },
+        });
+      } else {
+        client.submit({
+          mode: 'mesh3d',
+          tolerances,
+          keyring,
+          infillFactor: liveInfillRef.current,
+          meshKey,
+          sourceGeometry: sourceMesh,
+          meshConfig: {
+            ...committedMeshConfig,
+            baseColorHex: colorMeta.base,
+            capColorHex: colorMeta.cap,
+          },
+        });
       }
-    }, 180);
+    }, debounceMs);
 
     return () => {
       cancelled = true;
@@ -292,17 +415,87 @@ export function App() {
     };
   }, [
     mode,
-    templateConfig,
-    imageConfig,
-    meshConfig,
+    // Template geometric deps ONLY (NO colors!)
+    templateConfig.templateId,
+    templateConfig.scaleMm,
+    templateConfig.reliefHeightMm,
+    templateConfig.initialsText,
+    templateConfig.initialsShape,
+    // Image 2.5D geometric deps ONLY (NO colors!)
+    imageConfig.levels,
+    imageConfig.thresholdBias,
+    imageConfig.invertRelief,
+    imageConfig.sizeMm,
+    imageConfig.resolution,
+    imageConfig.reliefHeightMm,
     heightGrid,
+    // Mesh 3D COMMITTED geometric deps ONLY (NO colors!)
+    meshKey,
     sourceMesh,
+    committedMeshConfig.autoScaleToSwitch,
+    committedMeshConfig.targetSizeMm,
+    committedMeshConfig.convertMode,
+    committedMeshConfig.cutRatio,
+    committedMeshConfig.rotateXDeg,
+    committedMeshConfig.rotateYDeg,
+    committedMeshConfig.rotateZDeg,
+    committedMeshConfig.switchOffsetXMm,
+    committedMeshConfig.switchOffsetYMm,
+    committedMeshConfig.addReinforcementPedestal,
+    committedMeshConfig.yUpToZUp,
+    // Mechanical tolerances & keyring
     tolerances,
     keyring,
+  ]);
+
+  // Overlay instantáneo de colores e infill sobre la geometría en memoria (<0.1 ms, cero CSG)
+  const buildResult = useMemo<ClickerBuildResult | null>(() => {
+    if (!rawBuildResult) return null;
+
+    const gramsPLA = rawBuildResult.estimatedVolumeCm3 * 1.24 * costConfig.infillFactor;
+
+    const colorLayers = rawBuildResult.colorLayers.map((layer, idx) => {
+      let nextHex = layer.colorHex;
+      if (mode === 'image25d') {
+        nextHex = imageConfig.layerColors[idx] ?? layer.colorHex;
+      } else if (mode === 'mesh3d') {
+        if (rawBuildResult.colorLayers.length === 1) {
+          nextHex = meshConfig.capColorHex;
+        } else {
+          nextHex = idx === 0 ? meshConfig.baseColorHex : meshConfig.capColorHex;
+        }
+      } else if (builtColorMeta && builtColorMeta.mode === 'template') {
+        const lower = layer.colorHex.toLowerCase();
+        if (lower === builtColorMeta.primary.toLowerCase()) {
+          nextHex = templateConfig.primaryCapColorHex;
+        } else if (lower === builtColorMeta.accent.toLowerCase()) {
+          nextHex = templateConfig.accentColorHex;
+        } else if (lower === builtColorMeta.detail.toLowerCase()) {
+          nextHex = templateConfig.detailColorHex;
+        }
+      }
+      return nextHex === layer.colorHex ? layer : { ...layer, colorHex: nextHex };
+    });
+
+    return {
+      ...rawBuildResult,
+      colorLayers,
+      estimatedGramsPLA: gramsPLA,
+    };
+  }, [
+    rawBuildResult,
+    builtColorMeta,
+    mode,
+    templateConfig.primaryCapColorHex,
+    templateConfig.accentColorHex,
+    templateConfig.detailColorHex,
+    imageConfig.layerColors,
+    meshConfig.baseColorHex,
+    meshConfig.capColorHex,
     costConfig.infillFactor,
   ]);
 
-  // Métricas de impresión & costo en Quetzales (Q)
+  // Métricas de impresión & costo en Quetzales (Q) — instantáneo sin re-escanear triángulos
   const workshopEstimate = useMemo(() => {
     if (!buildResult) {
       return {
@@ -317,18 +510,18 @@ export function App() {
       };
     }
 
-    const metrics = estimatePrintMetrics(
-      buildResult.baseGeometry,
-      buildResult.capGeometry,
-      costConfig.infillFactor
-    );
-    const filamentCostQ = (metrics.gramsPLA / 1000) * costConfig.filamentPricePerKgQ;
+    const volumeCm3 = buildResult.estimatedVolumeCm3;
+    const gramsPLA = volumeCm3 * 1.24 * costConfig.infillFactor;
+    const estimatedMinutesK1Max = Math.max(8, Math.round(gramsPLA * 3.8 + 5));
+    const filamentCostQ = (gramsPLA / 1000) * costConfig.filamentPricePerKgQ;
     const keyringCostQ = keyring.enabled ? costConfig.keyringCostQ : 0;
     const totalCostQ = filamentCostQ + costConfig.switchCostQ + keyringCostQ;
     const suggestedPriceQ = totalCostQ * costConfig.saleMarkupMultiplier;
 
     return {
-      ...metrics,
+      volumeCm3,
+      gramsPLA,
+      estimatedMinutesK1Max,
       filamentCostQ,
       switchCostQ: costConfig.switchCostQ,
       keyringCostQ,
@@ -388,7 +581,59 @@ export function App() {
     showToast('Patrón demo 2.5D cargado');
   }, [showToast]);
 
-  // Handlers de STL/GLB
+  // Handlers de STL/GLB: live 60 FPS GPU preview + commit CSG al soltar o tras 350 ms
+  const handleMeshConfigChange = useCallback((next: Mesh3DConfig) => {
+    setMeshConfig(next);
+    const prev = meshConfigRef.current;
+    const geomChanged =
+      next.autoScaleToSwitch !== prev.autoScaleToSwitch ||
+      next.targetSizeMm !== prev.targetSizeMm ||
+      next.convertMode !== prev.convertMode ||
+      next.cutRatio !== prev.cutRatio ||
+      next.rotateXDeg !== prev.rotateXDeg ||
+      next.rotateYDeg !== prev.rotateYDeg ||
+      next.rotateZDeg !== prev.rotateZDeg ||
+      next.switchOffsetXMm !== prev.switchOffsetXMm ||
+      next.switchOffsetYMm !== prev.switchOffsetYMm ||
+      next.addReinforcementPedestal !== prev.addReinforcementPedestal ||
+      next.yUpToZUp !== prev.yUpToZUp;
+
+    if (!geomChanged) return; // Solo cambió color: cero CSG!
+
+    if (meshCommitTimerRef.current) window.clearTimeout(meshCommitTimerRef.current);
+    meshCommitTimerRef.current = window.setTimeout(() => {
+      setIsMeshDragging(false);
+      setCommittedMeshConfig(meshConfigRef.current);
+    }, 350);
+  }, []);
+
+  const handleMeshConfigCommitImmediate = useCallback((next: Mesh3DConfig) => {
+    if (meshCommitTimerRef.current) {
+      window.clearTimeout(meshCommitTimerRef.current);
+      meshCommitTimerRef.current = null;
+    }
+    setIsMeshDragging(false);
+    setMeshConfig(next);
+    setCommittedMeshConfig(next);
+  }, []);
+
+  const handleMeshSliderStart = useCallback(() => {
+    if (meshCommitTimerRef.current) {
+      window.clearTimeout(meshCommitTimerRef.current);
+      meshCommitTimerRef.current = null;
+    }
+    setIsMeshDragging(true);
+  }, []);
+
+  const handleMeshSliderCommit = useCallback(() => {
+    if (meshCommitTimerRef.current) {
+      window.clearTimeout(meshCommitTimerRef.current);
+      meshCommitTimerRef.current = null;
+    }
+    setIsMeshDragging(false);
+    setCommittedMeshConfig(meshConfigRef.current);
+  }, []);
+
   const handleUploadMeshFile = useCallback(
     async (file: File) => {
       setIsLoadingMesh(true);
@@ -397,8 +642,14 @@ export function App() {
         const geo = await parseUploadedMeshFile(file);
         const prev = sourceMeshRef.current;
         sourceMeshRef.current = geo;
+        const nextKey = `upload-${meshCounterRef.current++}-${file.name}`;
         setSourceMesh(geo);
-        setMeshConfig((c) => ({ ...c, fileName: file.name }));
+        setMeshKey(nextKey);
+        setMeshConfig((c) => {
+          const updated = { ...c, fileName: file.name };
+          setCommittedMeshConfig(updated);
+          return updated;
+        });
         if (prev && prev !== geo) {
           window.setTimeout(() => prev.dispose(), 0);
         }
@@ -418,8 +669,14 @@ export function App() {
     const geo = createSampleExternalMesh();
     const prev = sourceMeshRef.current;
     sourceMeshRef.current = geo;
+    const nextKey = `sample-${meshCounterRef.current++}`;
     setSourceMesh(geo);
-    setMeshConfig((c) => ({ ...c, fileName: 'figura-demo.stl' }));
+    setMeshKey(nextKey);
+    setMeshConfig((c) => {
+      const updated = { ...c, fileName: 'figura-demo.stl', yUpToZUp: true };
+      setCommittedMeshConfig(updated);
+      return updated;
+    });
     if (prev && prev !== geo) {
       window.setTimeout(() => prev.dispose(), 0);
     }
@@ -590,7 +847,9 @@ export function App() {
             {isBuilding ? (
               <>
                 <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
-                <span className="text-sky-300">Construyendo CSG…</span>
+                <span className="text-sky-300">
+                  {mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo CSG…'}
+                </span>
               </>
             ) : errorMessage ? (
               <>
@@ -639,7 +898,11 @@ export function App() {
               onUseSampleImage={handleUseSampleImage}
               isDecodingImage={isDecodingImage}
               meshConfig={meshConfig}
-              onMeshConfigChange={setMeshConfig}
+              meshSummary={meshTransformSummary}
+              onMeshConfigChange={handleMeshConfigChange}
+              onMeshConfigCommitImmediate={handleMeshConfigCommitImmediate}
+              onMeshSliderStart={handleMeshSliderStart}
+              onMeshSliderCommit={handleMeshSliderCommit}
               onUploadMeshFile={handleUploadMeshFile}
               onUseSampleMesh={handleUseSampleMesh}
               isLoadingMesh={isLoadingMesh}
@@ -661,7 +924,9 @@ export function App() {
             viewMode={viewMode}
             onViewModeChange={setViewMode}
             isBuilding={isBuilding}
+            buildingLabel={mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo…'}
             baseColorHex={activeBaseColorHex}
+            meshLivePreview={meshLivePreview}
           />
 
           {/* Banner de errores o advertencias */}

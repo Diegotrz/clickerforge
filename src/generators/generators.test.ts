@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_KEYRING,
@@ -6,7 +7,8 @@ import {
   type Mesh3DConfig,
   type TemplateConfig,
 } from '../types/clicker';
-import { validateGeometry } from '../cad/csgOps';
+import { mergeGeometriesClean, validateGeometry } from '../cad/csgOps';
+import { SWITCH_CHAMBER_EXTRA_MM, getBaseHeightMm } from '../cad/mxGeometry';
 import {
   TEMPLATE_CATALOG,
   buildTemplateClicker,
@@ -18,6 +20,7 @@ import {
   quantizeHeightGrid,
 } from './image25d';
 import {
+  computeMeshTransformSummary,
   convertExternalMeshToClicker,
   createSampleExternalMesh,
 } from './meshConverter';
@@ -185,17 +188,44 @@ describe('image25d generator', () => {
 });
 
 describe('meshConverter generator', () => {
-  it('converts sample external mesh in split mode', () => {
+  const baseMeshConfig: Mesh3DConfig = {
+    fileName: 'demo.glb',
+    autoScaleToSwitch: true,
+    targetSizeMm: 34,
+    convertMode: 'split',
+    cutRatio: 0.48,
+    rotateXDeg: 0,
+    rotateYDeg: 0,
+    rotateZDeg: 0,
+    switchOffsetXMm: 0,
+    switchOffsetYMm: 0,
+    addReinforcementPedestal: false,
+    yUpToZUp: true,
+    baseColorHex: '#334155',
+    capColorHex: '#38bdf8',
+  };
+
+  it('converts sample external mesh in split mode without pedestal blocks', () => {
+    const source = createSampleExternalMesh();
+    const res = convertExternalMeshToClicker(source, baseMeshConfig, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    source.dispose();
+    assertValidClickerResult(res);
+    // Sin pedestal de refuerzo y con auto-escala activa, no debe haber advertencia de zócalo ni franja extra
+    expect(res.colorLayers).toHaveLength(1);
+    expect(res.warnings.join(' ')).not.toContain('zócalo');
+    res.baseGeometry.dispose();
+    res.capGeometry.dispose();
+  });
+
+  it('converts sample external mesh in cap-only mode', () => {
     const source = createSampleExternalMesh();
     const cfg: Mesh3DConfig = {
-      fileName: 'demo.glb',
-      targetSizeMm: 34,
-      convertMode: 'split',
-      cutRatio: 0.48,
-      rotateZDeg: 0,
-      yUpToZUp: true,
-      baseColorHex: '#334155',
-      capColorHex: '#38bdf8',
+      ...baseMeshConfig,
+      convertMode: 'cap-only',
+      cutRatio: 0.45,
+      rotateZDeg: 15,
+      baseColorHex: '#1e293b',
+      capColorHex: '#f59e0b',
     };
 
     const res = convertExternalMeshToClicker(source, cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
@@ -205,22 +235,53 @@ describe('meshConverter generator', () => {
     res.capGeometry.dispose();
   });
 
-  it('converts sample external mesh in cap-only mode', () => {
-    const source = createSampleExternalMesh();
+  it('centers asymmetric mesh with long tail on torso centroid and auto-scales cleanly to MX switch', () => {
+    // Torso denso centrado en (0, 0) radio 8 mm + cola larga delgada saliendo hacia +X (hasta +34 mm)
+    const torso = new THREE.CylinderGeometry(8, 8, 22, 32, 8);
+    torso.rotateX(Math.PI / 2);
+    torso.translate(0, 0, 11);
+
+    const tail = new THREE.CylinderGeometry(1.4, 2.2, 26, 8, 1);
+    tail.rotateZ(Math.PI / 2);
+    tail.translate(21, 0, 10);
+
+    const asymmetric = mergeGeometriesClean([torso, tail]);
+    torso.dispose();
+    tail.dispose();
+
     const cfg: Mesh3DConfig = {
-      fileName: 'demo.glb',
-      targetSizeMm: 34,
-      convertMode: 'cap-only',
-      cutRatio: 0.45,
-      rotateZDeg: 15,
-      yUpToZUp: true,
-      baseColorHex: '#1e293b',
-      capColorHex: '#f59e0b',
+      ...baseMeshConfig,
+      yUpToZUp: false,
+      autoScaleToSwitch: true,
+      cutRatio: 0.5,
+      addReinforcementPedestal: false,
     };
 
-    const res = convertExternalMeshToClicker(source, cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
-    source.dispose();
+    const summary = computeMeshTransformSummary(asymmetric, cfg, DEFAULT_TOLERANCES);
+    const minSwitchSpan = DEFAULT_TOLERANCES.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
+
+    // El centro del bounding box estaría en X ≈ +13 mm por la cola;
+    // el centroide por mediana en la banda de corte debe quedarse en el torso (cerca de 0).
+    expect(Math.abs(summary.centroidXYMm[0])).toBeLessThan(2.5);
+    expect(Math.abs(summary.centroidXYMm[1])).toBeLessThan(1.5);
+
+    // Auto-escala cubre ancho/fondo del switch MX y alturas mínimas de base y tapa
+    expect(summary.sectionWidthMm).toBeGreaterThanOrEqual(minSwitchSpan - 0.15);
+    expect(summary.sectionDepthMm).toBeGreaterThanOrEqual(minSwitchSpan - 0.15);
+    expect(summary.lowerHeightMm).toBeGreaterThanOrEqual(getBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
+    expect(summary.upperHeightMm).toBeGreaterThanOrEqual(DEFAULT_TOLERANCES.stemDepthMm + 2.5 - 0.15);
+    expect(summary.meetsSwitchRequirements).toBe(true);
+
+    const res = convertExternalMeshToClicker(asymmetric, cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
     assertValidClickerResult(res);
+    // Sin pedestal ni bloques de refuerzo cuando la silueta ya cubre el switch
+    expect(res.colorLayers).toHaveLength(1);
+    expect(res.warnings).toHaveLength(0);
+
+    res.baseGeometry.computeBoundingBox();
+    expect(res.baseGeometry.boundingBox!.max.z).toBeCloseTo(summary.cutZMm, 1);
+
+    asymmetric.dispose();
     res.baseGeometry.dispose();
     res.capGeometry.dispose();
   });

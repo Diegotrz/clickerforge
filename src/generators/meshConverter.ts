@@ -5,10 +5,12 @@ import type {
   ClickerBuildResult,
   KeyringConfig,
   Mesh3DConfig,
+  MeshTransformSummary,
   SwitchTolerances,
 } from '../types/clicker';
 import {
   csgIntersect,
+  getGeometryTriangleCount,
   mergeGeometriesClean,
   normalizeGeometryForCSG,
   validateGeometry,
@@ -25,6 +27,276 @@ import {
 import { estimatePrintMetrics } from '../cad/stlExporter';
 import { computeColorLayers } from './templates';
 
+const DENSE_MESH_TRIANGLE_THRESHOLD = 80_000;
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+function getSortedPercentile(sorted: Float32Array, p: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  if (n === 1) return sorted[0];
+  const idx = clamp(p, 0, 1) * (n - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.min(n - 1, lo + 1);
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+/**
+ * Crea la matriz de orientación determinista 4×4 para una malla externa.
+ * Orden: conversión opcional Y-up→Z-up (+90° en X), luego rotaciones locales X, Y, Z.
+ */
+export function buildMeshOrientationMatrix(
+  config: Pick<Mesh3DConfig, 'yUpToZUp' | 'rotateXDeg' | 'rotateYDeg' | 'rotateZDeg'>,
+): THREE.Matrix4 {
+  const mat = new THREE.Matrix4();
+  const step = new THREE.Matrix4();
+
+  if (config.yUpToZUp) {
+    step.makeRotationX(Math.PI / 2);
+    mat.premultiply(step);
+  }
+  if (config.rotateXDeg) {
+    step.makeRotationX(THREE.MathUtils.degToRad(config.rotateXDeg));
+    mat.premultiply(step);
+  }
+  if (config.rotateYDeg) {
+    step.makeRotationY(THREE.MathUtils.degToRad(config.rotateYDeg));
+    mat.premultiply(step);
+  }
+  if (config.rotateZDeg) {
+    step.makeRotationZ(THREE.MathUtils.degToRad(config.rotateZDeg));
+    mat.premultiply(step);
+  }
+
+  return mat;
+}
+
+/**
+ * Calcula en CPU (sin clonar la geometría) la escala óptima, centroide por mediana
+ * de la banda de corte (±15%) y dimensiones finales en mm para vista previa GPU 60 FPS y CSG.
+ */
+export function computeMeshTransformSummary(
+  sourceGeometry: THREE.BufferGeometry,
+  config: Mesh3DConfig,
+  tolerances: SwitchTolerances,
+): MeshTransformSummary {
+  const posAttr = sourceGeometry.getAttribute('position');
+  const triangleCount = getGeometryTriangleCount(sourceGeometry);
+
+  if (!posAttr || posAttr.count === 0) {
+    return {
+      scaleFactor: 1,
+      widthMm: 0,
+      depthMm: 0,
+      heightMm: 0,
+      cutZMm: 0,
+      offsetMm: [0, 0, 0],
+      centroidXYMm: [0, 0],
+      sectionWidthMm: 0,
+      sectionDepthMm: 0,
+      lowerHeightMm: 0,
+      upperHeightMm: 0,
+      meetsSwitchRequirements: false,
+      triangleCount: 0,
+    };
+  }
+
+  const orientMat = buildMeshOrientationMatrix(config);
+  const m = orientMat.elements;
+  const m0 = m[0], m1 = m[1], m2 = m[2];
+  const m4 = m[4], m5 = m[5], m6 = m[6];
+  const m8 = m[8], m9 = m[9], m10 = m[10];
+
+  const vertexCount = posAttr.count;
+  const arr = posAttr.array;
+  const isFastF32 =
+    arr instanceof Float32Array &&
+    posAttr.itemSize === 3 &&
+    !(posAttr instanceof THREE.InterleavedBufferAttribute);
+
+  // Paso 1: bounds rotados sin clonar ni asignar vectores
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+
+  // Para mallas gigantes (>120k vértices), muestrear como máximo ~60k vértices para la mediana
+  const sampleStride = Math.max(1, Math.floor(vertexCount / 60_000));
+
+  for (let i = 0; i < vertexCount; i++) {
+    let lx: number, ly: number, lz: number;
+    if (isFastF32) {
+      const b = i * 3;
+      lx = (arr as Float32Array)[b];
+      ly = (arr as Float32Array)[b + 1];
+      lz = (arr as Float32Array)[b + 2];
+    } else {
+      lx = posAttr.getX(i);
+      ly = posAttr.getY(i);
+      lz = posAttr.getZ(i);
+    }
+
+    if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(lz)) continue;
+
+    const rx = m0 * lx + m4 * ly + m8 * lz;
+    const ry = m1 * lx + m5 * ly + m9 * lz;
+    const rz = m2 * lx + m6 * ly + m10 * lz;
+
+    if (rx < minX) minX = rx;
+    if (rx > maxX) maxX = rx;
+    if (ry < minY) minY = ry;
+    if (ry > maxY) maxY = ry;
+    if (rz < minZ) minZ = rz;
+    if (rz > maxZ) maxZ = rz;
+  }
+
+  const rawW = Math.max(1e-3, maxX - minX);
+  const rawD = Math.max(1e-3, maxY - minY);
+  const rawH = Math.max(1e-3, maxZ - minZ);
+  const cutRatio = clamp(config.cutRatio || 0.48, 0.2, 0.8);
+
+  const bandZMin =
+    config.convertMode === 'split'
+      ? minZ + rawH * cutRatio - rawH * 0.15
+      : minZ;
+  const bandZMax =
+    config.convertMode === 'split'
+      ? minZ + rawH * cutRatio + rawH * 0.15
+      : minZ + rawH * 0.30;
+
+  // Paso 2: recolectar X/Y en la banda de corte ±15%
+  const bandXs: number[] = [];
+  const bandYs: number[] = [];
+
+  for (let i = 0; i < vertexCount; i += sampleStride) {
+    let lx: number, ly: number, lz: number;
+    if (isFastF32) {
+      const b = i * 3;
+      lx = (arr as Float32Array)[b];
+      ly = (arr as Float32Array)[b + 1];
+      lz = (arr as Float32Array)[b + 2];
+    } else {
+      lx = posAttr.getX(i);
+      ly = posAttr.getY(i);
+      lz = posAttr.getZ(i);
+    }
+
+    if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(lz)) continue;
+    const rz = m2 * lx + m6 * ly + m10 * lz;
+    if (rz >= bandZMin && rz <= bandZMax) {
+      bandXs.push(m0 * lx + m4 * ly + m8 * lz);
+      bandYs.push(m1 * lx + m5 * ly + m9 * lz);
+    }
+  }
+
+  // Fallback a todos los vértices muestreados si la banda quedó muy escasa
+  if (bandXs.length < 6) {
+    bandXs.length = 0;
+    bandYs.length = 0;
+    for (let i = 0; i < vertexCount; i += sampleStride) {
+      let lx: number, ly: number, lz: number;
+      if (isFastF32) {
+        const b = i * 3;
+        lx = (arr as Float32Array)[b];
+        ly = (arr as Float32Array)[b + 1];
+        lz = (arr as Float32Array)[b + 2];
+      } else {
+        lx = posAttr.getX(i);
+        ly = posAttr.getY(i);
+        lz = posAttr.getZ(i);
+      }
+      if (!Number.isFinite(lx) || !Number.isFinite(ly) || !Number.isFinite(lz)) continue;
+      bandXs.push(m0 * lx + m4 * ly + m8 * lz);
+      bandYs.push(m1 * lx + m5 * ly + m9 * lz);
+    }
+  }
+
+  const sortedX = Float32Array.from(bandXs).sort();
+  const sortedY = Float32Array.from(bandYs).sort();
+
+  const cx = getSortedPercentile(sortedX, 0.5);
+  const cy = getSortedPercentile(sortedY, 0.5);
+
+  const usePercentiles = sortedX.length >= 64;
+  const loX = usePercentiles ? getSortedPercentile(sortedX, 0.02) : sortedX[0];
+  const hiX = usePercentiles ? getSortedPercentile(sortedX, 0.98) : sortedX[sortedX.length - 1];
+  const loY = usePercentiles ? getSortedPercentile(sortedY, 0.02) : sortedY[0];
+  const hiY = usePercentiles ? getSortedPercentile(sortedY, 0.98) : sortedY[sortedY.length - 1];
+
+  const bandSpanX = Math.max(1e-3, hiX - loX);
+  const bandSpanY = Math.max(1e-3, hiY - loY);
+  const rawSectionW = Math.max(bandSpanX * 0.15, 2 * Math.min(cx - loX, hiX - cx));
+  const rawSectionD = Math.max(bandSpanY * 0.15, 2 * Math.min(cy - loY, hiY - cy));
+
+  // Requisitos mínimos físicos del switch MX
+  const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
+  const minLowerHeightMm = getBaseHeightMm(tolerances);
+  const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
+
+  let scaleFactor: number;
+  if (config.autoScaleToSwitch) {
+    const scaleX = minSwitchSpanMm / Math.max(rawSectionW, 1e-3);
+    const scaleY = minSwitchSpanMm / Math.max(rawSectionD, 1e-3);
+    if (config.convertMode === 'split') {
+      const scaleLower = minLowerHeightMm / Math.max(rawH * cutRatio, 1e-3);
+      const scaleUpper = minUpperHeightMm / Math.max(rawH * (1 - cutRatio), 1e-3);
+      scaleFactor = Math.max(scaleX, scaleY, scaleLower, scaleUpper);
+    } else {
+      scaleFactor = Math.max(scaleX, scaleY, 28 / Math.max(rawW, rawD, 1e-3));
+    }
+  } else {
+    const targetSizeMm = clamp(config.targetSizeMm || 36, 25, 85);
+    scaleFactor = targetSizeMm / Math.max(rawW, rawD, 1e-3);
+  }
+
+  const widthMm = rawW * scaleFactor;
+  const depthMm = rawD * scaleFactor;
+  const heightMm = rawH * scaleFactor;
+  const sectionWidthMm = rawSectionW * scaleFactor;
+  const sectionDepthMm = rawSectionD * scaleFactor;
+
+  const lowerHeightMm =
+    config.convertMode === 'split' ? Math.max(0.5, heightMm * cutRatio) : minLowerHeightMm;
+  const upperHeightMm =
+    config.convertMode === 'split' ? Math.max(0.5, heightMm - lowerHeightMm) : heightMm;
+  const cutZMm = config.convertMode === 'split' ? lowerHeightMm : minLowerHeightMm;
+
+  const switchOffsetXMm = clamp(config.switchOffsetXMm || 0, -15, 15);
+  const switchOffsetYMm = clamp(config.switchOffsetYMm || 0, -15, 15);
+
+  const offsetMm: [number, number, number] = [
+    -cx * scaleFactor - switchOffsetXMm,
+    -cy * scaleFactor - switchOffsetYMm,
+    -minZ * scaleFactor,
+  ];
+
+  const meetsSwitchRequirements =
+    config.convertMode === 'split'
+      ? sectionWidthMm >= minSwitchSpanMm - 0.15 &&
+        sectionDepthMm >= minSwitchSpanMm - 0.15 &&
+        lowerHeightMm >= minLowerHeightMm - 0.15 &&
+        upperHeightMm >= minUpperHeightMm - 0.15
+      : sectionWidthMm >= minSwitchSpanMm - 0.15 && sectionDepthMm >= minSwitchSpanMm - 0.15;
+
+  return {
+    scaleFactor,
+    widthMm,
+    depthMm,
+    heightMm,
+    cutZMm,
+    offsetMm,
+    centroidXYMm: [cx, cy],
+    sectionWidthMm,
+    sectionDepthMm,
+    lowerHeightMm,
+    upperHeightMm,
+    meetsSwitchRequirements,
+    triangleCount,
+  };
+}
+
 /**
  * Crea una figurita sencilla de prueba offline (osito/muñequito Y-up) para demostrar el conversor.
  */
@@ -37,7 +309,15 @@ export function createSampleExternalMesh(): THREE.BufferGeometry {
   parts.push(body);
 
   // Belly base cap so body reads plump and solid
-  const bottomCap = new THREE.SphereGeometry(11.5, 20, 12, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5);
+  const bottomCap = new THREE.SphereGeometry(
+    11.5,
+    20,
+    12,
+    0,
+    Math.PI * 2,
+    Math.PI * 0.5,
+    Math.PI * 0.5,
+  );
   bottomCap.scale(1, 0.25, 1);
   bottomCap.translate(0, 2.8, 0);
   parts.push(bottomCap);
@@ -103,9 +383,9 @@ export async function parseUploadedMeshFile(file: File): Promise<THREE.BufferGeo
         (error) =>
           reject(
             new Error(
-              `No se pudo leer "${file.name}": ${error instanceof Error ? error.message : String(error)}`
-            )
-          )
+              `No se pudo leer "${file.name}": ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          ),
       );
     });
 
@@ -123,7 +403,8 @@ export async function parseUploadedMeshFile(file: File): Promise<THREE.BufferGeo
       throw new Error(`El archivo "${file.name}" no contiene ninguna malla 3D utilizable.`);
     }
 
-    const merged = meshes.length === 1 ? normalizeGeometryForCSG(meshes[0]) : mergeGeometriesClean(meshes);
+    const merged =
+      meshes.length === 1 ? normalizeGeometryForCSG(meshes[0]) : mergeGeometriesClean(meshes);
     for (const g of meshes) g.dispose();
     if (!validateGeometry(merged).valid) {
       merged.dispose();
@@ -132,90 +413,76 @@ export async function parseUploadedMeshFile(file: File): Promise<THREE.BufferGeo
     return merged;
   }
 
-  throw new Error(
-    `Formato no soportado para "${file.name}". Usa archivos .STL, .GLB o .GLTF.`
-  );
+  throw new Error(`Formato no soportado para "${file.name}". Usa archivos .STL, .GLB o .GLTF.`);
 }
 
-function createSliceBox(
-  spanXY: number,
+function createSliceBoxFromBounds(
+  box: THREE.Box3,
   zMin: number,
-  zMax: number
+  zMax: number,
 ): THREE.BufferGeometry {
+  const pad = 4;
+  const spanX = Math.max(10, box.max.x - box.min.x + pad * 2);
+  const spanY = Math.max(10, box.max.y - box.min.y + pad * 2);
+  const centerX = (box.min.x + box.max.x) / 2;
+  const centerY = (box.min.y + box.max.y) / 2;
   const height = Math.max(0.1, zMax - zMin);
-  const box = new THREE.BoxGeometry(spanXY, spanXY, height);
-  box.translate(0, 0, zMin + height / 2);
-  const clean = normalizeGeometryForCSG(box);
-  box.dispose();
+
+  const slice = new THREE.BoxGeometry(spanX, spanY, height);
+  slice.translate(centerX, centerY, zMin + height / 2);
+  const clean = normalizeGeometryForCSG(slice);
+  slice.dispose();
   return clean;
 }
 
 /**
  * Convierte cualquier BufferGeometry externa en un clicker MX listo para imprimir.
+ * - Centra en el centroide por mediana de la banda ±15% del corte (inmune a colas/orejas).
+ * - Auto-escala para cubrir el socket MX si `config.autoScaleToSwitch === true`.
+ * - NO añade bloques de refuerzo feos salvo que `config.addReinforcementPedestal === true`.
  */
 export function convertExternalMeshToClicker(
   sourceGeometry: THREE.BufferGeometry,
   config: Mesh3DConfig,
   tolerances: SwitchTolerances,
   keyring: KeyringConfig,
-  infillFactor = 0.45
+  infillFactor = 0.45,
 ): ClickerBuildResult {
   const warnings: string[] = [];
-  const working = normalizeGeometryForCSG(sourceGeometry);
+  const summary = computeMeshTransformSummary(sourceGeometry, config, tolerances);
 
-  if (config.yUpToZUp) {
-    working.rotateX(Math.PI / 2);
-  }
-  if (config.rotateZDeg) {
-    working.rotateZ(THREE.MathUtils.degToRad(config.rotateZDeg));
-  }
-
-  working.computeBoundingBox();
-  if (!working.boundingBox || working.boundingBox.isEmpty()) {
-    working.dispose();
+  if (summary.triangleCount === 0) {
     throw new Error('La geometría externa está vacía o tiene dimensiones inválidas.');
   }
 
-  const rawSize = new THREE.Vector3();
-  const rawCenter = new THREE.Vector3();
-  working.boundingBox.getSize(rawSize);
-  working.boundingBox.getCenter(rawCenter);
+  if (summary.triangleCount > DENSE_MESH_TRIANGLE_THRESHOLD) {
+    warnings.push(
+      `Malla densa (${summary.triangleCount.toLocaleString('es-GT')} triángulos). El corte se ejecuta en segundo plano.`,
+    );
+  }
 
-  // Center on XY and sit flat on Z = 0
-  working.translate(-rawCenter.x, -rawCenter.y, -working.boundingBox.min.z);
-
-  const footprintMax = Math.max(rawSize.x, rawSize.y, 1e-3);
-  const minSafeFootprint = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
-  const targetSizeMm = Math.max(18, config.targetSizeMm || 36);
-  const scaleFactor = targetSizeMm / footprintMax;
-
-  working.scale(scaleFactor, scaleFactor, scaleFactor);
+  const working = normalizeGeometryForCSG(sourceGeometry);
+  const orientMat = buildMeshOrientationMatrix(config);
+  working.applyMatrix4(orientMat);
+  working.scale(summary.scaleFactor, summary.scaleFactor, summary.scaleFactor);
+  working.translate(summary.offsetMm[0], summary.offsetMm[1], summary.offsetMm[2]);
   working.computeBoundingBox();
   working.computeBoundingSphere();
 
-  const scaledSize = new THREE.Vector3();
-  working.boundingBox!.getSize(scaledSize);
-
+  const workingBox = working.boundingBox!;
   const baseHeightMm = getBaseHeightMm(tolerances);
   const capBaseHeightMm = getCapBaseHeightMm(tolerances);
-
-  if (scaledSize.x < minSafeFootprint || scaledSize.y < minSafeFootprint) {
-    warnings.push(
-      `El modelo (${scaledSize.x.toFixed(1)}×${scaledSize.y.toFixed(1)} mm) es estrecho para el socket MX; se añadió una base de refuerzo redondeada.`
-    );
-  }
+  const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
+  const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
 
   let baseGeometry: THREE.BufferGeometry;
   let capGeometry: THREE.BufferGeometry;
   let bandSpecs: Array<{ label: string; colorHex: string; heightMm: number }> = [];
 
   if (config.convertMode === 'split') {
-    const cutRatio = Math.max(0.2, Math.min(0.8, config.cutRatio || 0.45));
-    const cutZ = Math.max(0.5, scaledSize.z * cutRatio);
-    const sliceSpan = Math.max(scaledSize.x, scaledSize.y) + 8;
-
-    const lowerSliceBox = createSliceBox(sliceSpan, -2, cutZ);
-    const upperSliceBox = createSliceBox(sliceSpan, cutZ, scaledSize.z + 2);
+    const cutZ = summary.cutZMm;
+    const lowerSliceBox = createSliceBoxFromBounds(workingBox, -2, cutZ);
+    const upperSliceBox = createSliceBoxFromBounds(workingBox, cutZ, workingBox.max.z + 2);
 
     let lowerHalf: THREE.BufferGeometry;
     let upperHalf: THREE.BufferGeometry;
@@ -228,81 +495,83 @@ export function convertExternalMeshToClicker(
       working.dispose();
     }
 
-    // Validate slices; fallback warnings if model was too thin
     lowerHalf.computeBoundingBox();
     upperHalf.computeBoundingBox();
 
     const lowerBox = lowerHalf.boundingBox;
     const upperBox = upperHalf.boundingBox;
 
-    // Pad lower half so it always houses the full MX socket height & walls safely
-    const lowerW = Math.max(
-      minSafeFootprint,
-      lowerBox ? lowerBox.max.x - lowerBox.min.x : minSafeFootprint
-    );
-    const lowerD = Math.max(
-      minSafeFootprint,
-      lowerBox ? lowerBox.max.y - lowerBox.min.y : minSafeFootprint
-    );
-    const lowerH = lowerBox ? lowerBox.max.z - lowerBox.min.z : 0;
+    const lowerValid = Boolean(lowerBox && !lowerBox.isEmpty() && validateGeometry(lowerHalf).valid);
+    const upperValid = Boolean(upperBox && !upperBox.isEmpty() && validateGeometry(upperHalf).valid);
 
-    if (lowerH < baseHeightMm) {
-      warnings.push(
-        `La mitad inferior mide ${lowerH.toFixed(1)} mm (< ${baseHeightMm.toFixed(1)} mm requeridos por el socket MX); se agregó un zócalo inferior de soporte.`
-      );
-    }
+    const lowerH = lowerBox ? lowerBox.max.z - lowerBox.min.z : 0;
+    const lowerNeedsPad =
+      lowerH < baseHeightMm ||
+      summary.sectionWidthMm < minSwitchSpanMm ||
+      summary.sectionDepthMm < minSwitchSpanMm;
 
     let outerBaseSolid: THREE.BufferGeometry;
-    if (!lowerBox || lowerBox.isEmpty() || !validateGeometry(lowerHalf).valid) {
-      const padShape = createRoundedRectShape(lowerW, lowerD, Math.min(6, lowerW * 0.2));
+    if (!lowerValid) {
+      warnings.push('La mitad inferior quedó vacía tras el corte; se generó un zócalo de respaldo.');
+      const padShape = createRoundedRectShape(minSwitchSpanMm, minSwitchSpanMm, 5);
       outerBaseSolid = extrudeShapeZ(padShape, baseHeightMm, 0);
       lowerHalf.dispose();
-    } else if (
-      lowerH < baseHeightMm ||
-      lowerBox.max.x - lowerBox.min.x < minSafeFootprint ||
-      lowerBox.max.y - lowerBox.min.y < minSafeFootprint
-    ) {
-      const padH = Math.max(0.1, baseHeightMm - lowerH);
-      const padShape = createRoundedRectShape(lowerW, lowerD, Math.min(6, Math.min(lowerW, lowerD) * 0.22));
-      const pad = extrudeShapeZ(padShape, Math.max(padH + 0.15, 2.0), 0);
+    } else if (config.addReinforcementPedestal) {
+      const padW = Math.max(minSwitchSpanMm, summary.sectionWidthMm + 2.0);
+      const padD = Math.max(minSwitchSpanMm, summary.sectionDepthMm + 2.0);
+      const padH = lowerNeedsPad ? Math.max(2.0, baseHeightMm - lowerH + 0.15) : 2.2;
+      const padShape = createRoundedRectShape(padW, padD, Math.min(6, Math.min(padW, padD) * 0.22));
+      const pad = extrudeShapeZ(padShape, padH, 0, {
+        enabled: true,
+        thickness: 0.35,
+        size: 0.3,
+        segments: 1,
+      });
       const raisedLower = lowerHalf.clone();
-      raisedLower.translate(0, 0, Math.max(0, baseHeightMm - lowerH));
+      raisedLower.translate(0, 0, Math.max(0, lowerNeedsPad ? baseHeightMm - lowerH : padH - 0.3));
       outerBaseSolid = mergeGeometriesClean([pad, raisedLower]);
       pad.dispose();
       raisedLower.dispose();
       lowerHalf.dispose();
     } else {
+      // Sin pedestal de refuerzo: respetar exactamente la silueta original del personaje
+      if (lowerNeedsPad) {
+        warnings.push(
+          `La mitad inferior (${lowerH.toFixed(1)} mm) o la sección (${summary.sectionWidthMm.toFixed(1)}×${summary.sectionDepthMm.toFixed(1)} mm) es ajustada para el socket MX (${minSwitchSpanMm.toFixed(1)} mm). Activa "Auto-ajustar tamaño" o el pedestal opcional si deseas refuerzo.`,
+        );
+      }
       outerBaseSolid = lowerHalf;
     }
 
     baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring);
     outerBaseSolid.dispose();
 
-    // Prepare upper half as cap resting flat on Z = 0
+    // Tapa superior
     let upperSolid: THREE.BufferGeometry;
-    if (!upperBox || upperBox.isEmpty() || !validateGeometry(upperHalf).valid) {
-      warnings.push('La mitad superior quedó demasiado delgada; se creó una tapa MX de respaldo.');
-      const fallbackShape = createRoundedRectShape(
-        Math.max(minSafeFootprint, scaledSize.x),
-        Math.max(minSafeFootprint, scaledSize.y),
-        Math.min(5, scaledSize.x * 0.2)
-      );
+    if (!upperValid) {
+      warnings.push('La mitad superior quedó vacía tras el corte; se creó una tapa MX de respaldo.');
+      const fallbackShape = createRoundedRectShape(minSwitchSpanMm, minSwitchSpanMm, 5);
       upperSolid = extrudeShapeZ(fallbackShape, capBaseHeightMm, 0);
       upperHalf.dispose();
     } else {
-      upperHalf.translate(0, 0, -upperBox.min.z);
+      upperHalf.translate(0, 0, -upperBox!.min.z);
       upperHalf.computeBoundingBox();
       const uH = upperHalf.boundingBox!.max.z - upperHalf.boundingBox!.min.z;
       const uW = upperHalf.boundingBox!.max.x - upperHalf.boundingBox!.min.x;
       const uD = upperHalf.boundingBox!.max.y - upperHalf.boundingBox!.min.y;
+      const upperNeedsPad =
+        uH < minUpperHeightMm ||
+        summary.sectionWidthMm < minSwitchSpanMm ||
+        summary.sectionDepthMm < minSwitchSpanMm;
 
-      if (uH < capBaseHeightMm || uW < minSafeFootprint || uD < minSafeFootprint) {
-        warnings.push(
-          `La mitad superior (${uH.toFixed(1)} mm) se reforzó con una base de tapa MX de ${capBaseHeightMm.toFixed(1)} mm para alojar la cruceta.`
+      if (config.addReinforcementPedestal) {
+        const capW = Math.max(minSwitchSpanMm, Math.min(uW, summary.sectionWidthMm + 1.5));
+        const capD = Math.max(minSwitchSpanMm, Math.min(uD, summary.sectionDepthMm + 1.5));
+        const capPadShape = createRoundedRectShape(
+          capW,
+          capD,
+          Math.min(5.5, Math.min(capW, capD) * 0.22),
         );
-        const capW = Math.max(minSafeFootprint, uW);
-        const capD = Math.max(minSafeFootprint, uD);
-        const capPadShape = createRoundedRectShape(capW, capD, Math.min(5.5, Math.min(capW, capD) * 0.22));
         const capPad = extrudeShapeZ(capPadShape, capBaseHeightMm, 0);
         const upperTop = upperHalf.clone();
         upperTop.translate(0, 0, capBaseHeightMm - 0.15);
@@ -311,27 +580,54 @@ export function convertExternalMeshToClicker(
         upperTop.dispose();
         upperHalf.dispose();
       } else {
+        if (upperNeedsPad) {
+          warnings.push(
+            `La mitad superior (${uH.toFixed(1)} mm) es compacta para el vástago MX (${minUpperHeightMm.toFixed(1)} mm mín.).`,
+          );
+        }
         upperSolid = upperHalf;
       }
     }
 
-    capGeometry = buildMxCapFromOuterSolid(upperSolid, tolerances);
+    const maxCavityW = Math.max(6.8, Math.min(summary.sectionWidthMm - 3.2, tolerances.socketSizeMm + 2.4));
+    const maxCavityD = Math.max(6.8, Math.min(summary.sectionDepthMm - 3.2, tolerances.socketSizeMm + 2.4));
+
+    capGeometry = buildMxCapFromOuterSolid(
+      upperSolid,
+      tolerances,
+      config.addReinforcementPedestal
+        ? undefined
+        : {
+            maxCavityWidthMm: maxCavityW,
+            maxCavityDepthMm: maxCavityD,
+          },
+    );
     upperSolid.dispose();
 
     capGeometry.computeBoundingBox();
     const totalCapH = capGeometry.boundingBox ? capGeometry.boundingBox.max.z : capBaseHeightMm;
-    const upperFeatureH = Math.max(0, totalCapH - capBaseHeightMm);
 
-    bandSpecs = [
-      { label: 'Base Tapa MX', colorHex: config.baseColorHex, heightMm: Math.min(capBaseHeightMm, totalCapH) },
-      ...(upperFeatureH > 0.2
-        ? [{ label: 'Figura Superior', colorHex: config.capColorHex, heightMm: upperFeatureH }]
-        : []),
-    ];
+    if (config.addReinforcementPedestal) {
+      const upperFeatureH = Math.max(0, totalCapH - capBaseHeightMm);
+      bandSpecs = [
+        { label: 'Pedestal Tapa MX', colorHex: config.baseColorHex, heightMm: Math.min(capBaseHeightMm, totalCapH) },
+        ...(upperFeatureH > 0.2
+          ? [{ label: 'Figura Superior', colorHex: config.capColorHex, heightMm: upperFeatureH }]
+          : []),
+      ];
+    } else {
+      bandSpecs = [
+        { label: 'Tapa Figura 3D', colorHex: config.capColorHex, heightMm: totalCapH },
+      ];
+    }
   } else {
-    // 'cap-only': keep full model resting on top of a standard rounded MX cap
-    const padW = Math.max(minSafeFootprint, scaledSize.x + 2.0);
-    const padD = Math.max(minSafeFootprint, scaledSize.y + 2.0);
+    // 'cap-only': figura completa montada encima de tapa y base MX
+    const padW = config.addReinforcementPedestal
+      ? Math.max(minSwitchSpanMm, summary.widthMm + 2.0)
+      : Math.max(minSwitchSpanMm, Math.min(summary.sectionWidthMm + 2.0, summary.widthMm + 1.0));
+    const padD = config.addReinforcementPedestal
+      ? Math.max(minSwitchSpanMm, summary.depthMm + 2.0)
+      : Math.max(minSwitchSpanMm, Math.min(summary.sectionDepthMm + 2.0, summary.depthMm + 1.0));
     const radius = Math.min(6.0, Math.min(padW, padD) * 0.2);
 
     const baseShape = createRoundedRectShape(padW, padD, radius);
@@ -362,7 +658,7 @@ export function convertExternalMeshToClicker(
 
     bandSpecs = [
       { label: 'Base de Tapa', colorHex: config.baseColorHex, heightMm: capBaseHeightMm },
-      { label: 'Figura 3D', colorHex: config.capColorHex, heightMm: scaledSize.z - 0.15 },
+      { label: 'Figura 3D', colorHex: config.capColorHex, heightMm: Math.max(0.2, summary.heightMm - 0.15) },
     ];
   }
 

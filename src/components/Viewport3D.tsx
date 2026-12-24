@@ -16,14 +16,25 @@ import {
 import type {
   ClickerBuildResult,
   ColorLayerSpec,
+  Mesh3DConfig,
+  MeshTransformSummary,
   SwitchTolerances,
   ViewportViewMode,
 } from '../types/clicker';
+import { buildMeshOrientationMatrix } from '../generators/meshConverter';
+import { getBaseHeightMm } from '../cad/mxGeometry';
 import {
   SWITCH_MAX_TRAVEL_MM,
   SWITCH_STEM_TOP_OFFSET_MM,
   SwitchPreview3D,
 } from './SwitchPreview3D';
+
+export interface MeshLivePreviewState {
+  active: boolean;
+  sourceGeometry: THREE.BufferGeometry;
+  config: Mesh3DConfig;
+  summary: MeshTransformSummary;
+}
 
 export interface Viewport3DProps {
   buildResult: ClickerBuildResult | null;
@@ -31,7 +42,9 @@ export interface Viewport3DProps {
   viewMode: ViewportViewMode;
   onViewModeChange: (mode: ViewportViewMode) => void;
   isBuilding?: boolean;
+  buildingLabel?: string;
   baseColorHex?: string;
+  meshLivePreview?: MeshLivePreviewState | null;
 }
 
 interface DimensionsMm {
@@ -289,6 +302,7 @@ interface SceneContentProps {
   tolerances: SwitchTolerances;
   viewMode: ViewportViewMode;
   baseColorHex: string;
+  meshLivePreview?: MeshLivePreviewState | null;
   explodedRatio: number;
   sectionOffsetMm: number;
   pressTriggerCount: number;
@@ -299,11 +313,132 @@ interface SceneContentProps {
   playUpstroke: (enabled: boolean) => void;
 }
 
+function MeshLivePreviewLayer({
+  preview,
+  tolerances,
+  clippingPlanes,
+}: {
+  preview: MeshLivePreviewState;
+  tolerances: SwitchTolerances;
+  clippingPlanes: THREE.Plane[];
+}) {
+  const groupRef = useRef<THREE.Group | null>(null);
+  const { sourceGeometry, config, summary } = preview;
+
+  useEffect(() => {
+    const grp = groupRef.current;
+    if (!grp) return;
+    const orient = buildMeshOrientationMatrix(config);
+    const scaleMat = new THREE.Matrix4().makeScale(
+      summary.scaleFactor,
+      summary.scaleFactor,
+      summary.scaleFactor,
+    );
+    const transMat = new THREE.Matrix4().makeTranslation(
+      summary.offsetMm[0],
+      summary.offsetMm[1],
+      summary.offsetMm[2],
+    );
+    grp.matrix.copy(transMat).multiply(scaleMat).multiply(orient);
+    grp.matrixAutoUpdate = false;
+    grp.matrixWorldNeedsUpdate = true;
+  }, [config, summary]);
+
+  const previewMaterial = useMemo(() => {
+    return new THREE.MeshStandardMaterial({
+      color: config.capColorHex || '#38bdf8',
+      roughness: 0.45,
+      metalness: 0.08,
+      transparent: true,
+      opacity: 0.72,
+      clippingPlanes,
+      side: THREE.DoubleSide,
+    });
+  }, [config.capColorHex, clippingPlanes]);
+
+  const wireframeEdgesGeo = useMemo(() => {
+    const box = new THREE.BoxGeometry(
+      tolerances.socketSizeMm,
+      tolerances.socketSizeMm,
+      getBaseHeightMm(tolerances),
+    );
+    const edges = new THREE.EdgesGeometry(box);
+    box.dispose();
+    return edges;
+  }, [tolerances]);
+
+  useEffect(() => {
+    return () => {
+      previewMaterial.dispose();
+    };
+  }, [previewMaterial]);
+
+  useEffect(() => {
+    return () => {
+      wireframeEdgesGeo.dispose();
+    };
+  }, [wireframeEdgesGeo]);
+
+  const baseHeightMm = getBaseHeightMm(tolerances);
+  const planeSpan = Math.max(summary.widthMm, summary.depthMm, 36) + 14;
+  const switchZ = config.convertMode === 'split' ? summary.cutZMm : baseHeightMm;
+
+  return (
+    <group name="mesh-live-preview">
+      {/* Original uploaded mesh transformed purely on GPU (0 ms) */}
+      <group ref={groupRef} matrixAutoUpdate={false}>
+        <mesh geometry={sourceGeometry} material={previewMaterial} castShadow receiveShadow />
+      </group>
+
+      {/* Glowing translucent horizontal cutting plane in split mode */}
+      {config.convertMode === 'split' && (
+        <group position={[0, 0, summary.cutZMm]}>
+          <mesh>
+            <planeGeometry args={[planeSpan, planeSpan]} />
+            <meshBasicMaterial
+              color="#38bdf8"
+              transparent
+              opacity={0.22}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+          <mesh>
+            <ringGeometry args={[Math.min(planeSpan * 0.48, 42), Math.min(planeSpan * 0.5, 43.2), 48]} />
+            <meshBasicMaterial
+              color="#fbbf24"
+              transparent
+              opacity={0.85}
+              side={THREE.DoubleSide}
+              depthWrite={false}
+            />
+          </mesh>
+        </group>
+      )}
+
+      {/* Ghost MX switch & socket guide at exact centered (0, 0) section position */}
+      <SwitchPreview3D
+        tolerances={tolerances}
+        positionZ={switchZ}
+        opacity={0.72}
+        clippingPlanes={clippingPlanes}
+      />
+      <lineSegments
+        geometry={wireframeEdgesGeo}
+        position={[0, 0, switchZ - baseHeightMm / 2]}
+      >
+        <lineBasicMaterial color="#fbbf24" transparent opacity={0.75} depthTest={false} />
+      </lineSegments>
+    </group>
+  );
+}
+
 function SceneContent({
   buildResult,
   tolerances,
   viewMode,
   baseColorHex,
+  meshLivePreview,
   explodedRatio,
   sectionOffsetMm,
   pressTriggerCount,
@@ -663,54 +798,64 @@ function SceneContent({
 
       {/* === Z-UP CAD ASSEMBLY GROUP (+Z becomes world +Y) === */}
       <group rotation={[-Math.PI / 2, 0, 0]} name="clicker-z-up-root">
-        {/* Base mesh (always resting at Z = 0) */}
-        {buildResult?.baseGeometry && (
-          <mesh
-            geometry={buildResult.baseGeometry}
-            material={baseMaterial}
-            position={basePos}
-            castShadow
-            receiveShadow
-            name="clicker-base"
-          />
-        )}
-
-        {/* Blue MX Switch inside socket (hidden in OrcaSlicer plate mode) */}
-        {viewMode !== 'plate' && (
-          <SwitchPreview3D
+        {meshLivePreview?.active ? (
+          <MeshLivePreviewLayer
+            preview={meshLivePreview}
             tolerances={tolerances}
-            pressOffsetMm={effectivePressMm}
-            positionZ={switchPosZ}
             clippingPlanes={activeClippingPlanes}
           />
-        )}
+        ) : (
+          <>
+            {/* Base mesh (always resting at Z = 0) */}
+            {buildResult?.baseGeometry && (
+              <mesh
+                geometry={buildResult.baseGeometry}
+                material={baseMaterial}
+                position={basePos}
+                castShadow
+                receiveShadow
+                name="clicker-base"
+              />
+            )}
 
-        {/* Cap mesh (vertex-colored filament layers, clickable to test click!) */}
-        {coloredCapGeometry && (
-          <mesh
-            geometry={coloredCapGeometry}
-            material={capMaterial}
-            position={capPos}
-            castShadow
-            receiveShadow
-            onPointerDown={handleCapPointerDown}
-            onPointerOver={(e) => {
-              if (viewMode === 'plate') return;
-              e.stopPropagation();
-              setCapHovered(true);
-            }}
-            onPointerOut={() => setCapHovered(false)}
-            name="clicker-cap"
-          />
+            {/* Blue MX Switch inside socket (hidden in OrcaSlicer plate mode) */}
+            {viewMode !== 'plate' && (
+              <SwitchPreview3D
+                tolerances={tolerances}
+                pressOffsetMm={effectivePressMm}
+                positionZ={switchPosZ}
+                clippingPlanes={activeClippingPlanes}
+              />
+            )}
+
+            {/* Cap mesh (vertex-colored filament layers, clickable to test click!) */}
+            {coloredCapGeometry && (
+              <mesh
+                geometry={coloredCapGeometry}
+                material={capMaterial}
+                position={capPos}
+                castShadow
+                receiveShadow
+                onPointerDown={handleCapPointerDown}
+                onPointerOver={(e) => {
+                  if (viewMode === 'plate') return;
+                  e.stopPropagation();
+                  setCapHovered(true);
+                }}
+                onPointerOut={() => setCapHovered(false)}
+                name="clicker-cap"
+              />
+            )}
+          </>
         )}
 
         {/* Exploded view vertical centerline guide */}
-        {viewMode === 'exploded' && explodedRatio > 0.05 && (
+        {!meshLivePreview?.active && viewMode === 'exploded' && explodedRatio > 0.05 && (
           <primitive object={guideLineObject} />
         )}
 
         {/* OrcaSlicer print orientation labels */}
-        {viewMode === 'plate' && baseMetrics && (
+        {!meshLivePreview?.active && viewMode === 'plate' && baseMetrics && (
           <Html
             position={[
               basePos[0] + baseMetrics.center.x,
@@ -726,7 +871,7 @@ function SceneContent({
           </Html>
         )}
 
-        {viewMode === 'plate' && capMetrics && (
+        {!meshLivePreview?.active && viewMode === 'plate' && capMetrics && (
           <Html
             position={[
               capPos[0] + capMetrics.center.x,
@@ -776,7 +921,9 @@ export function Viewport3D({
   viewMode,
   onViewModeChange,
   isBuilding = false,
+  buildingLabel,
   baseColorHex = '#334155',
+  meshLivePreview = null,
 }: Viewport3DProps) {
   const [explodedPercent, setExplodedPercent] = useState(65);
   const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
@@ -834,6 +981,7 @@ export function Viewport3D({
           tolerances={tolerances}
           viewMode={viewMode}
           baseColorHex={baseColorHex}
+          meshLivePreview={meshLivePreview}
           explodedRatio={explodedPercent / 100}
           sectionOffsetMm={sectionOffsetMm}
           pressTriggerCount={pressTriggerCount}
@@ -873,7 +1021,7 @@ export function Viewport3D({
           {isBuilding && (
             <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-slate-900/85 px-2.5 py-1.5 text-xs font-medium text-sky-300 shadow-lg backdrop-blur-md">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>Construyendo...</span>
+              <span>{buildingLabel ?? 'Construyendo...'}</span>
             </div>
           )}
 

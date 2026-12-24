@@ -118,27 +118,34 @@ function createCenteredBoxZ(width: number, depth: number, zMin: number, zMax: nu
 
 /**
  * Sólido de recorte interno del socket MX:
- * - Cámara inferior ensanchada `(socketSizeMm + 0.8) x (socketSizeMm + 0.8)` desde Z = 1.6 hasta 1.6 + innerCavityDepthMm.
+ * - Si se pasa `baseTopZMm`, alinea el labio superior del socket exactamente a esa altura
+ *   (útil para bases divididas de personajes que miden más de 12.6 mm).
+ * - Por defecto (`topZ = getBaseHeightMm(tolerances)`), deja el piso cerrado inferior de 1.6 mm.
+ * - Cámara inferior ensanchada `(socketSizeMm + 0.8) x (socketSizeMm + 0.8)` con altura `innerCavityDepthMm`.
  * - Recorte superior `socketSizeMm x socketSizeMm` con solape de 0.05 mm hacia la cámara inferior
- *   y sobresaliendo 2.0 mm sobre la altura nominal de la base para evitar caras coplanares.
- * Mantiene el piso inferior cerrado de 1.6 mm.
+ *   y sobresaliendo 2.0 mm arriba para evitar caras coplanares.
  */
-export function createMxSocketCutoutGeometry(tolerances: SwitchTolerances): THREE.BufferGeometry {
-  const baseHeight = getBaseHeightMm(tolerances);
-  const chamberTopZ = BASE_FLOOR_THICKNESS_MM + tolerances.innerCavityDepthMm;
+export function createMxSocketCutoutGeometry(
+  tolerances: SwitchTolerances,
+  baseTopZMm?: number,
+): THREE.BufferGeometry {
+  const minBaseHeight = getBaseHeightMm(tolerances);
+  const topZ = Math.max(minBaseHeight, baseTopZMm ?? minBaseHeight);
+  const chamberTopZ = topZ - tolerances.plateThicknessMm;
+  const chamberBottomZ = chamberTopZ - tolerances.innerCavityDepthMm;
   const chamberSize = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM;
 
   const lowerChamber = createCenteredBoxZ(
     chamberSize,
     chamberSize,
-    BASE_FLOOR_THICKNESS_MM,
+    chamberBottomZ,
     chamberTopZ,
   );
   const upperSocket = createCenteredBoxZ(
     tolerances.socketSizeMm,
     tolerances.socketSizeMm,
     chamberTopZ - SOCKET_OVERLAP_MM,
-    baseHeight + SOCKET_TOP_PROTRUSION_MM,
+    topZ + SOCKET_TOP_PROTRUSION_MM,
   );
 
   const combined = csgUnion(lowerChamber, upperSocket);
@@ -246,7 +253,7 @@ export function buildMxBaseFromOuterSolid(
     withKeyring = united;
   }
 
-  const cutout = createMxSocketCutoutGeometry(tolerances);
+  const cutout = createMxSocketCutoutGeometry(tolerances, baseHeightMm);
   const result = csgSubtract(withKeyring, cutout);
   withKeyring.dispose();
   cutout.dispose();
@@ -343,7 +350,12 @@ export function createMxStemPostGeometry(
 export function buildMxCapFromOuterSolid(
   outerCapSolid: THREE.BufferGeometry,
   tolerances: SwitchTolerances,
-  options?: { wallThicknessMm?: number; skirtHeightMm?: number },
+  options?: {
+    wallThicknessMm?: number;
+    skirtHeightMm?: number;
+    maxCavityWidthMm?: number;
+    maxCavityDepthMm?: number;
+  },
 ): THREE.BufferGeometry {
   const solid = normalizeGeometryForCSG(outerCapSolid);
   solid.computeBoundingBox();
@@ -369,8 +381,16 @@ export function buildMxCapFromOuterSolid(
   const fallbackHalfX = Math.max(3.6, outerW / 2 - wallT);
   const fallbackHalfY = Math.max(3.6, outerD / 2 - wallT);
 
-  const cavityHalfX = Math.max(3.4, minHalfX > 3.4 ? minHalfX : fallbackHalfX);
-  const cavityHalfY = Math.max(3.4, minHalfY > 3.4 ? minHalfY : fallbackHalfY);
+  let cavityHalfX = Math.max(3.4, minHalfX > 3.4 ? minHalfX : fallbackHalfX);
+  let cavityHalfY = Math.max(3.4, minHalfY > 3.4 ? minHalfY : fallbackHalfY);
+
+  if (options?.maxCavityWidthMm !== undefined && Number.isFinite(options.maxCavityWidthMm)) {
+    cavityHalfX = Math.max(3.4, Math.min(cavityHalfX, options.maxCavityWidthMm / 2));
+  }
+  if (options?.maxCavityDepthMm !== undefined && Number.isFinite(options.maxCavityDepthMm)) {
+    cavityHalfY = Math.max(3.4, Math.min(cavityHalfY, options.maxCavityDepthMm / 2));
+  }
+
   const cavityW = cavityHalfX * 2;
   const cavityD = cavityHalfY * 2;
   const cavityRadius = Math.min(2.6, Math.min(cavityW, cavityD) * 0.16);

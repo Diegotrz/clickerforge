@@ -132,13 +132,36 @@ export type MeshConvertMode = 'split' | 'cap-only';
 
 export interface Mesh3DConfig {
   fileName: string | null;
+  autoScaleToSwitch: boolean;
   targetSizeMm: number;
   convertMode: MeshConvertMode;
   cutRatio: number;
+  rotateXDeg: number;
+  rotateYDeg: number;
   rotateZDeg: number;
+  switchOffsetXMm: number;
+  switchOffsetYMm: number;
+  addReinforcementPedestal: boolean;
   yUpToZUp: boolean;
   baseColorHex: string;
   capColorHex: string;
+}
+
+export interface MeshTransformSummary {
+  scaleFactor: number;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  cutZMm: number;
+  /** Traslación final aplicada a la malla rotada y escalada para centrar la sección en (0,0) y apoyar minZ=0. */
+  offsetMm: [number, number, number];
+  centroidXYMm: [number, number];
+  sectionWidthMm: number;
+  sectionDepthMm: number;
+  lowerHeightMm: number;
+  upperHeightMm: number;
+  meetsSwitchRequirements: boolean;
+  triangleCount: number;
 }
 
 export type ViewportViewMode = 'assembled' | 'exploded' | 'section' | 'plate';

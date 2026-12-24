@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Box,
+  Crosshair,
   Download,
   Image as ImageIcon,
   Link2,
@@ -17,6 +19,7 @@ import type {
   KeyringConfig,
   KeyringPosition,
   Mesh3DConfig,
+  MeshTransformSummary,
   SwitchTolerances,
   TemplateConfig,
   TemplateId,
@@ -134,7 +137,11 @@ export interface SidebarProps {
   onUseSampleImage: () => void;
   isDecodingImage: boolean;
   meshConfig: Mesh3DConfig;
+  meshSummary: MeshTransformSummary | null;
   onMeshConfigChange: (next: Mesh3DConfig) => void;
+  onMeshConfigCommitImmediate: (next: Mesh3DConfig) => void;
+  onMeshSliderStart: () => void;
+  onMeshSliderCommit: () => void;
   onUploadMeshFile: (file: File) => void;
   onUseSampleMesh: () => void;
   isLoadingMesh: boolean;
@@ -166,7 +173,11 @@ export function Sidebar({
   onUseSampleImage,
   isDecodingImage,
   meshConfig,
+  meshSummary,
   onMeshConfigChange,
+  onMeshConfigCommitImmediate,
+  onMeshSliderStart,
+  onMeshSliderCommit,
   onUploadMeshFile,
   onUseSampleMesh,
   isLoadingMesh,
@@ -724,6 +735,26 @@ export function Sidebar({
                   Usar figura demo
                 </button>
               </div>
+
+              {meshSummary && (
+                <div className="mt-2.5 flex items-center justify-center gap-2 text-[10px] text-slate-400">
+                  <span className="rounded-md bg-slate-950/80 px-2 py-0.5 font-mono text-slate-300 ring-1 ring-slate-800">
+                    {meshSummary.triangleCount.toLocaleString('es-GT')} triángulos
+                  </span>
+                  <span className="rounded-md bg-slate-950/80 px-2 py-0.5 font-mono text-sky-300 ring-1 ring-slate-800">
+                    {meshSummary.widthMm.toFixed(1)}×{meshSummary.depthMm.toFixed(1)}×{meshSummary.heightMm.toFixed(1)} mm
+                  </span>
+                </div>
+              )}
+
+              {meshSummary && meshSummary.triangleCount > 80_000 && (
+                <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/10 px-2.5 py-1.5 text-left text-[10px] text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  <span>
+                    Malla densa (&gt;80k triángulos, ej. Hunyuan3D). La vista previa corre a 60 FPS en GPU y el corte CSG se procesa en Web Worker al soltar sliders.
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Modo de conversión */}
@@ -735,7 +766,9 @@ export function Sidebar({
                 <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onMeshConfigChange({ ...meshConfig, convertMode: 'split' })}
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({ ...meshConfig, convertMode: 'split' })
+                    }
                     className={`rounded-lg px-2 py-2 text-[11px] font-semibold transition-colors cursor-pointer ${
                       meshConfig.convertMode === 'split'
                         ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50'
@@ -746,7 +779,9 @@ export function Sidebar({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onMeshConfigChange({ ...meshConfig, convertMode: 'cap-only' })}
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({ ...meshConfig, convertMode: 'cap-only' })
+                    }
                     className={`rounded-lg px-2 py-2 text-[11px] font-semibold transition-colors cursor-pointer ${
                       meshConfig.convertMode === 'cap-only'
                         ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50'
@@ -764,6 +799,7 @@ export function Sidebar({
                     <span className="text-slate-300">Plano de corte</span>
                     <span className="font-mono text-amber-300 tabular-nums">
                       {Math.round(meshConfig.cutRatio * 100)}%
+                      {meshSummary ? ` · Z ${meshSummary.cutZMm.toFixed(1)} mm` : ''}
                     </span>
                   </div>
                   <input
@@ -771,8 +807,13 @@ export function Sidebar({
                     className="cf-slider cf-slider-amber"
                     min={0.2}
                     max={0.8}
-                    step={0.02}
+                    step={0.01}
                     value={meshConfig.cutRatio}
+                    onPointerDown={onMeshSliderStart}
+                    onTouchStart={onMeshSliderStart}
+                    onPointerUp={onMeshSliderCommit}
+                    onTouchEnd={onMeshSliderCommit}
+                    onKeyUp={onMeshSliderCommit}
                     onChange={(e) =>
                       onMeshConfigChange({
                         ...meshConfig,
@@ -783,53 +824,260 @@ export function Sidebar({
                 </div>
               )}
 
-              <div>
-                <div className="mb-1 flex items-center justify-between text-xs">
-                  <span className="text-slate-300">Tamaño objetivo</span>
-                  <span className="font-mono text-sky-300 tabular-nums">
-                    {meshConfig.targetSizeMm.toFixed(0)} mm
+              {/* Auto-escala al Switch MX + escala manual 25-85 mm */}
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="text-xs font-medium text-slate-200">
+                    Auto-ajustar tamaño al Switch MX
                   </span>
+                  <input
+                    type="checkbox"
+                    checked={meshConfig.autoScaleToSwitch}
+                    onChange={(e) =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        autoScaleToSwitch: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 rounded accent-sky-400"
+                  />
+                </label>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">
+                      {meshConfig.autoScaleToSwitch ? 'Tamaño auto (arrastra para manual)' : 'Escala manual'}
+                    </span>
+                    <span className="font-mono text-sky-300 tabular-nums">
+                      {meshSummary
+                        ? `${Math.max(meshSummary.widthMm, meshSummary.depthMm).toFixed(1)} mm`
+                        : `${meshConfig.targetSizeMm.toFixed(0)} mm`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="cf-slider"
+                    min={25}
+                    max={85}
+                    step={1}
+                    value={Math.min(
+                      85,
+                      Math.max(
+                        25,
+                        Math.round(
+                          meshConfig.autoScaleToSwitch && meshSummary
+                            ? Math.max(meshSummary.widthMm, meshSummary.depthMm)
+                            : meshConfig.targetSizeMm,
+                        ),
+                      ),
+                    )}
+                    onPointerDown={onMeshSliderStart}
+                    onTouchStart={onMeshSliderStart}
+                    onPointerUp={onMeshSliderCommit}
+                    onTouchEnd={onMeshSliderCommit}
+                    onKeyUp={onMeshSliderCommit}
+                    onChange={(e) =>
+                      onMeshConfigChange({
+                        ...meshConfig,
+                        autoScaleToSwitch: false,
+                        targetSizeMm: parseFloat(e.target.value),
+                      })
+                    }
+                  />
                 </div>
-                <input
-                  type="range"
-                  className="cf-slider"
-                  min={22}
-                  max={56}
-                  step={1}
-                  value={meshConfig.targetSizeMm}
-                  onChange={(e) =>
-                    onMeshConfigChange({
-                      ...meshConfig,
-                      targetSizeMm: parseFloat(e.target.value),
-                    })
-                  }
-                />
+
+                {meshSummary && (
+                  <div className="flex items-center justify-between text-[10px] text-slate-400">
+                    <span>
+                      Sección:{' '}
+                      <span className="font-mono text-slate-200">
+                        {meshSummary.sectionWidthMm.toFixed(1)}×{meshSummary.sectionDepthMm.toFixed(1)} mm
+                      </span>
+                    </span>
+                    <span
+                      className={
+                        meshSummary.meetsSwitchRequirements
+                          ? 'text-emerald-400 font-medium'
+                          : 'text-amber-300 font-medium'
+                      }
+                    >
+                      {meshSummary.meetsSwitchRequirements ? '✓ Cubre MX' : '⚠ Ajustado'}
+                    </span>
+                  </div>
+                )}
               </div>
 
-              <div>
-                <div className="mb-1 flex items-center justify-between text-xs">
+              {/* Desplazamiento fino del switch X/Y */}
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1 text-[11px] font-medium text-slate-200">
+                    <Crosshair className="h-3 w-3 text-sky-400" />
+                    Desplazamiento Switch X / Y
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        switchOffsetXMm: 0,
+                        switchOffsetYMm: 0,
+                      })
+                    }
+                    className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 ring-1 ring-slate-700 hover:text-sky-300 cursor-pointer"
+                  >
+                    Centrar
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <div className="mb-0.5 flex justify-between text-[10px]">
+                      <span className="text-slate-400">Eje X</span>
+                      <span className="font-mono text-sky-300 tabular-nums">
+                        {meshConfig.switchOffsetXMm >= 0 ? '+' : ''}
+                        {meshConfig.switchOffsetXMm.toFixed(1)} mm
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider"
+                      min={-15}
+                      max={15}
+                      step={0.5}
+                      value={meshConfig.switchOffsetXMm}
+                      onPointerDown={onMeshSliderStart}
+                      onTouchStart={onMeshSliderStart}
+                      onPointerUp={onMeshSliderCommit}
+                      onTouchEnd={onMeshSliderCommit}
+                      onKeyUp={onMeshSliderCommit}
+                      onChange={(e) =>
+                        onMeshConfigChange({
+                          ...meshConfig,
+                          switchOffsetXMm: parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-0.5 flex justify-between text-[10px]">
+                      <span className="text-slate-400">Eje Y</span>
+                      <span className="font-mono text-sky-300 tabular-nums">
+                        {meshConfig.switchOffsetYMm >= 0 ? '+' : ''}
+                        {meshConfig.switchOffsetYMm.toFixed(1)} mm
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider"
+                      min={-15}
+                      max={15}
+                      step={0.5}
+                      value={meshConfig.switchOffsetYMm}
+                      onPointerDown={onMeshSliderStart}
+                      onTouchStart={onMeshSliderStart}
+                      onPointerUp={onMeshSliderCommit}
+                      onTouchEnd={onMeshSliderCommit}
+                      onKeyUp={onMeshSliderCommit}
+                      onChange={(e) =>
+                        onMeshConfigChange({
+                          ...meshConfig,
+                          switchOffsetYMm: parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Rotación rápida 90° en X / Y / Z + slider fino Z */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
                   <span className="flex items-center gap-1 text-slate-300">
                     <RotateCw className="h-3 w-3 text-slate-400" />
-                    Rotación Z
+                    Orientación 3D
                   </span>
-                  <span className="font-mono text-sky-300 tabular-nums">
-                    {meshConfig.rotateZDeg}°
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        rotateXDeg: 0,
+                        rotateYDeg: 0,
+                        rotateZDeg: 0,
+                      })
+                    }
+                    className="rounded px-1.5 py-0.5 text-[10px] text-slate-400 ring-1 ring-slate-700 hover:text-sky-300 cursor-pointer"
+                  >
+                    Reset 0°
+                  </button>
                 </div>
-                <input
-                  type="range"
-                  className="cf-slider"
-                  min={0}
-                  max={360}
-                  step={15}
-                  value={meshConfig.rotateZDeg}
-                  onChange={(e) =>
-                    onMeshConfigChange({
-                      ...meshConfig,
-                      rotateZDeg: parseFloat(e.target.value),
-                    })
-                  }
-                />
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        rotateXDeg: (meshConfig.rotateXDeg + 90) % 360,
+                      })
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900 py-1.5 text-[10px] font-semibold text-slate-200 hover:border-sky-400/50 hover:text-sky-200 cursor-pointer"
+                  >
+                    +90° X ({meshConfig.rotateXDeg}°)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        rotateYDeg: (meshConfig.rotateYDeg + 90) % 360,
+                      })
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900 py-1.5 text-[10px] font-semibold text-slate-200 hover:border-sky-400/50 hover:text-sky-200 cursor-pointer"
+                  >
+                    +90° Y ({meshConfig.rotateYDeg}°)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        rotateZDeg: (meshConfig.rotateZDeg + 90) % 360,
+                      })
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900 py-1.5 text-[10px] font-semibold text-slate-200 hover:border-sky-400/50 hover:text-sky-200 cursor-pointer"
+                  >
+                    +90° Z ({meshConfig.rotateZDeg}°)
+                  </button>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[10px]">
+                    <span className="text-slate-400">Rotación Z fina</span>
+                    <span className="font-mono text-sky-300 tabular-nums">
+                      {meshConfig.rotateZDeg}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="cf-slider"
+                    min={0}
+                    max={360}
+                    step={5}
+                    value={meshConfig.rotateZDeg}
+                    onPointerDown={onMeshSliderStart}
+                    onTouchStart={onMeshSliderStart}
+                    onPointerUp={onMeshSliderCommit}
+                    onTouchEnd={onMeshSliderCommit}
+                    onKeyUp={onMeshSliderCommit}
+                    onChange={(e) =>
+                      onMeshConfigChange({
+                        ...meshConfig,
+                        rotateZDeg: parseFloat(e.target.value),
+                      })
+                    }
+                  />
+                </div>
               </div>
 
               <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2 cursor-pointer">
@@ -838,9 +1086,29 @@ export function Sidebar({
                   type="checkbox"
                   checked={meshConfig.yUpToZUp}
                   onChange={(e) =>
-                    onMeshConfigChange({
+                    onMeshConfigCommitImmediate({
                       ...meshConfig,
                       yUpToZUp: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 rounded accent-sky-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-2 cursor-pointer">
+                <div>
+                  <span className="block text-xs text-slate-200">Agregar pedestal de refuerzo</span>
+                  <span className="block text-[10px] text-slate-500">
+                    Desactivado = conserva silueta original
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={meshConfig.addReinforcementPedestal}
+                  onChange={(e) =>
+                    onMeshConfigCommitImmediate({
+                      ...meshConfig,
+                      addReinforcementPedestal: e.target.checked,
                     })
                   }
                   className="h-4 w-4 rounded accent-sky-400"

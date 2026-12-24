@@ -45,20 +45,48 @@ function getBounds(geometry: THREE.BufferGeometry) {
 }
 
 describe('csgOps', () => {
-  it('normaliza atributos, elimina extras y convierte a no-indexada', () => {
+  it('normaliza atributos con Float32Array, elimina extras/NaN y marca cache __csgNormalized', () => {
     const raw = new THREE.BoxGeometry(10, 10, 10);
     raw.setAttribute('color', new THREE.BufferAttribute(new Float32Array(raw.getAttribute('position').count * 3), 3));
     const norm = normalizeGeometryForCSG(raw);
 
     expect(norm.index).toBeNull();
     expect(Object.keys(norm.attributes).sort()).toEqual(['normal', 'position', 'uv']);
+    expect(norm.getAttribute('position').array).toBeInstanceOf(Float32Array);
+    expect(norm.getAttribute('normal').array).toBeInstanceOf(Float32Array);
+    expect(norm.getAttribute('uv').array).toBeInstanceOf(Float32Array);
+    expect(norm.userData.__csgNormalized).toBe(true);
+
     const check = validateGeometry(norm);
     expect(check.valid).toBe(true);
     expect(check.hasNaN).toBe(false);
     expect(check.triangleCount).toBe(12);
 
+    // Fast-path cache returns independent cloned Float32Array buffers
+    const normCached = normalizeGeometryForCSG(norm);
+    expect(normCached.userData.__csgNormalized).toBe(true);
+    expect(normCached.getAttribute('position').array).not.toBe(norm.getAttribute('position').array);
+    expect(validateGeometry(normCached).triangleCount).toBe(12);
+
+    // Filtrado de triángulos con NaN y degenerados
+    const dirty = norm.clone();
+    const dirtyPos = dirty.getAttribute('position').array as Float32Array;
+    dirtyPos[0] = Number.NaN; // primer triángulo inválido
+    // segundo triángulo degenerado (colineal)
+    dirtyPos[9] = 0; dirtyPos[10] = 0; dirtyPos[11] = 0;
+    dirtyPos[12] = 0; dirtyPos[13] = 0; dirtyPos[14] = 0;
+    dirtyPos[15] = 0; dirtyPos[16] = 0; dirtyPos[17] = 0;
+    dirty.userData.__csgNormalized = false;
+    const cleaned = normalizeGeometryForCSG(dirty);
+    expect(cleaned.userData.__csgNormalized).toBe(true);
+    expect(validateGeometry(cleaned).hasNaN).toBe(false);
+    expect(validateGeometry(cleaned).triangleCount).toBe(10);
+
     raw.dispose();
     norm.dispose();
+    normCached.dispose();
+    dirty.dispose();
+    cleaned.dispose();
   });
 
   it('ejecuta unión, sustracción, intersección y merge limpio con volumen correcto', () => {
@@ -138,7 +166,7 @@ describe('mxGeometry', () => {
     }
   });
 
-  it('createMxSocketCutoutGeometry deja piso cerrado de 1.6 mm y sobresale arriba', () => {
+  it('createMxSocketCutoutGeometry deja piso cerrado de 1.6 mm y soporta bases más altas', () => {
     const cutout = createMxSocketCutoutGeometry(DEFAULT_TOLERANCES);
     const bounds = getBounds(cutout);
     expect(bounds.min.z).toBeCloseTo(1.6, 3);
@@ -146,6 +174,14 @@ describe('mxGeometry', () => {
     expect(bounds.size.x).toBeCloseTo(DEFAULT_TOLERANCES.socketSizeMm + 0.8, 2);
     expect(validateGeometry(cutout).valid).toBe(true);
     cutout.dispose();
+
+    // Base dividida más alta (20 mm): el labio superior debe alinearse arriba en Z = 20 mm
+    const tallCutout = createMxSocketCutoutGeometry(DEFAULT_TOLERANCES, 20);
+    const tallBounds = getBounds(tallCutout);
+    expect(tallBounds.min.z).toBeCloseTo(20 - DEFAULT_TOLERANCES.plateThicknessMm - DEFAULT_TOLERANCES.innerCavityDepthMm, 3);
+    expect(tallBounds.max.z).toBeCloseTo(22.0, 2);
+    expect(validateGeometry(tallCutout).valid).toBe(true);
+    tallCutout.dispose();
   });
 
   it('genera tapa MX y vástago (+) válidos apoyados en Z=0 sin soportes', () => {
