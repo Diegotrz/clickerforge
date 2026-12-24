@@ -1,0 +1,302 @@
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_KEYRING,
+  DEFAULT_TOLERANCES,
+  type ClickerBuildResult,
+  type ColorLayerSpec,
+} from '../types/clicker';
+import {
+  computeMeshVolumeMm3,
+  csgIntersect,
+  csgSubtract,
+  csgUnion,
+  mergeGeometriesClean,
+  normalizeGeometryForCSG,
+  validateGeometry,
+} from './csgOps';
+import {
+  BASE_FLOOR_THICKNESS_MM,
+  CAP_ROOF_THICKNESS_MM,
+  buildMxBaseFromOuterSolid,
+  buildMxCapFromOuterSolid,
+  createKeyringGeometry,
+  createMxSocketCutoutGeometry,
+  createMxStemPostGeometry,
+  createRoundedRectShape,
+  extrudeShapeZ,
+  getBaseHeightMm,
+  getCapBaseHeightMm,
+} from './mxGeometry';
+import {
+  estimatePrintMetrics,
+  exportClickerZipPack,
+  exportGeometryToBinarySTL,
+  generateOrcaSlicerInstructions,
+} from './stlExporter';
+import { buildToleranceTestPack } from './toleranceTest';
+
+function getBounds(geometry: THREE.BufferGeometry) {
+  geometry.computeBoundingBox();
+  const box = geometry.boundingBox!;
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  return { min: box.min, max: box.max, size };
+}
+
+describe('csgOps', () => {
+  it('normaliza atributos, elimina extras y convierte a no-indexada', () => {
+    const raw = new THREE.BoxGeometry(10, 10, 10);
+    raw.setAttribute('color', new THREE.BufferAttribute(new Float32Array(raw.getAttribute('position').count * 3), 3));
+    const norm = normalizeGeometryForCSG(raw);
+
+    expect(norm.index).toBeNull();
+    expect(Object.keys(norm.attributes).sort()).toEqual(['normal', 'position', 'uv']);
+    const check = validateGeometry(norm);
+    expect(check.valid).toBe(true);
+    expect(check.hasNaN).toBe(false);
+    expect(check.triangleCount).toBe(12);
+
+    raw.dispose();
+    norm.dispose();
+  });
+
+  it('ejecuta unión, sustracción, intersección y merge limpio con volumen correcto', () => {
+    const a = new THREE.BoxGeometry(10, 10, 10);
+    const b = new THREE.BoxGeometry(10, 10, 10);
+    b.translate(5, 0, 0);
+
+    const u = csgUnion(a, b);
+    const s = csgSubtract(a, b);
+    const inter = csgIntersect(a, b);
+    const merged = mergeGeometriesClean([a, b]);
+
+    expect(computeMeshVolumeMm3(u)).toBeCloseTo(1500, 0);
+    expect(computeMeshVolumeMm3(s)).toBeCloseTo(500, 0);
+    expect(computeMeshVolumeMm3(inter)).toBeCloseTo(500, 0);
+    expect(validateGeometry(merged).triangleCount).toBe(24);
+
+    a.dispose();
+    b.dispose();
+    u.dispose();
+    s.dispose();
+    inter.dispose();
+    merged.dispose();
+  });
+});
+
+describe('mxGeometry', () => {
+  it('calcula alturas nominales MX exactas por defecto', () => {
+    expect(BASE_FLOOR_THICKNESS_MM).toBe(1.6);
+    expect(CAP_ROOF_THICKNESS_MM).toBe(2.2);
+    expect(getBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(12.6, 4);
+    expect(getCapBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(8.0, 4);
+  });
+
+  it('genera base MX válida apoyada en Z=0 con socket recortado y argolla', () => {
+    const baseHeight = getBaseHeightMm(DEFAULT_TOLERANCES);
+    const outerShape = createRoundedRectShape(24, 24, 4);
+    const outerSolid = extrudeShapeZ(outerShape, baseHeight, 0, {
+      enabled: true,
+      thickness: 0.4,
+      size: 0.4,
+      segments: 2,
+    });
+
+    const baseGeo = buildMxBaseFromOuterSolid(outerSolid, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const validation = validateGeometry(baseGeo);
+    const bounds = getBounds(baseGeo);
+    const volume = computeMeshVolumeMm3(baseGeo);
+
+    expect(validation.valid).toBe(true);
+    expect(validation.hasNaN).toBe(false);
+    expect(validation.triangleCount).toBeGreaterThan(200);
+    expect(bounds.min.z).toBeCloseTo(0, 3);
+    expect(bounds.max.z).toBeCloseTo(12.6, 2);
+    // La argolla 'top' debe extender Y más allá de +12 mm
+    expect(bounds.max.y).toBeGreaterThan(15);
+    expect(volume).toBeGreaterThan(2500);
+    expect(volume).toBeLessThan(8000);
+
+    outerSolid.dispose();
+    baseGeo.dispose();
+  });
+
+  it('createKeyringGeometry devuelve null cuando está deshabilitada y genera malla para cada posición', () => {
+    expect(
+      createKeyringGeometry({ ...DEFAULT_KEYRING, enabled: false }, { x: 12, y: 12 }, 12.6),
+    ).toBeNull();
+
+    for (const pos of ['top', 'left', 'right', 'corner'] as const) {
+      const ring = createKeyringGeometry({ ...DEFAULT_KEYRING, position: pos }, { x: 12, y: 12 }, 12.6);
+      expect(ring).not.toBeNull();
+      const bounds = getBounds(ring!);
+      expect(bounds.min.z).toBeCloseTo(0, 3);
+      expect(bounds.max.z).toBeCloseTo(6.4, 2);
+      expect(validateGeometry(ring!).valid).toBe(true);
+      ring!.dispose();
+    }
+  });
+
+  it('createMxSocketCutoutGeometry deja piso cerrado de 1.6 mm y sobresale arriba', () => {
+    const cutout = createMxSocketCutoutGeometry(DEFAULT_TOLERANCES);
+    const bounds = getBounds(cutout);
+    expect(bounds.min.z).toBeCloseTo(1.6, 3);
+    expect(bounds.max.z).toBeGreaterThan(14.0);
+    expect(bounds.size.x).toBeCloseTo(DEFAULT_TOLERANCES.socketSizeMm + 0.8, 2);
+    expect(validateGeometry(cutout).valid).toBe(true);
+    cutout.dispose();
+  });
+
+  it('genera tapa MX y vástago (+) válidos apoyados en Z=0 sin soportes', () => {
+    const capHeight = getCapBaseHeightMm(DEFAULT_TOLERANCES);
+    const outerShape = createRoundedRectShape(24, 24, 4);
+    const outerCap = extrudeShapeZ(outerShape, capHeight, 0, {
+      enabled: true,
+      thickness: 0.4,
+      size: 0.4,
+      segments: 2,
+    });
+
+    const stem = createMxStemPostGeometry(DEFAULT_TOLERANCES);
+    const stemBounds = getBounds(stem);
+    expect(stemBounds.min.z).toBeCloseTo(0, 3);
+    expect(validateGeometry(stem).valid).toBe(true);
+    expect(computeMeshVolumeMm3(stem)).toBeGreaterThan(50);
+
+    const capGeo = buildMxCapFromOuterSolid(outerCap, DEFAULT_TOLERANCES);
+    const validation = validateGeometry(capGeo);
+    const bounds = getBounds(capGeo);
+    const volume = computeMeshVolumeMm3(capGeo);
+
+    expect(validation.valid).toBe(true);
+    expect(validation.hasNaN).toBe(false);
+    expect(validation.triangleCount).toBeGreaterThan(200);
+    expect(bounds.min.z).toBeCloseTo(0, 3);
+    expect(bounds.max.z).toBeCloseTo(8.0, 2);
+    expect(volume).toBeGreaterThan(1000);
+    expect(volume).toBeLessThan(6000);
+
+    outerCap.dispose();
+    stem.dispose();
+    capGeo.dispose();
+  });
+});
+
+describe('toleranceTest', () => {
+  it('genera placa de calibración con 3 sockets MX y 3 crucetas (+) válidas en Z=0', () => {
+    const pack = buildToleranceTestPack(DEFAULT_TOLERANCES);
+
+    const baseVal = validateGeometry(pack.baseTestGeometry);
+    const stemVal = validateGeometry(pack.stemTestGeometry);
+    const combVal = validateGeometry(pack.combinedGeometry);
+
+    expect(baseVal.valid).toBe(true);
+    expect(stemVal.valid).toBe(true);
+    expect(combVal.valid).toBe(true);
+    expect(baseVal.hasNaN).toBe(false);
+    expect(stemVal.hasNaN).toBe(false);
+    expect(combVal.hasNaN).toBe(false);
+
+    const baseBounds = getBounds(pack.baseTestGeometry);
+    const stemBounds = getBounds(pack.stemTestGeometry);
+    const combBounds = getBounds(pack.combinedGeometry);
+
+    expect(baseBounds.min.z).toBeCloseTo(0, 3);
+    expect(stemBounds.min.z).toBeCloseTo(0, 3);
+    expect(combBounds.min.z).toBeCloseTo(0, 3);
+    expect(baseBounds.size.x).toBeGreaterThan(55);
+    expect(stemBounds.size.x).toBeGreaterThan(40);
+    expect(combBounds.size.y).toBeGreaterThan(baseBounds.size.y);
+
+    expect(computeMeshVolumeMm3(pack.baseTestGeometry)).toBeGreaterThan(1000);
+    expect(computeMeshVolumeMm3(pack.stemTestGeometry)).toBeGreaterThan(500);
+    expect(pack.summary).toContain('14.00');
+    expect(pack.summary).toContain('14.15');
+    expect(pack.summary).toContain('14.30');
+    expect(pack.summary).toContain('1.25');
+    expect(pack.summary).toContain('1.35');
+    expect(pack.summary).toContain('1.45');
+
+    pack.baseTestGeometry.dispose();
+    pack.stemTestGeometry.dispose();
+    pack.combinedGeometry.dispose();
+  });
+});
+
+describe('stlExporter', () => {
+  it('exporta STL binario con tamaño exacto 84 + 50 * triCount bytes y header ASCII válido', () => {
+    const box = new THREE.BoxGeometry(20, 20, 10);
+    const val = validateGeometry(box);
+    const headerMsg = 'ClickerForge Test Header - mm';
+    const buffer = exportGeometryToBinarySTL(box, headerMsg);
+
+    expect(buffer.byteLength).toBe(84 + 50 * val.triangleCount);
+
+    const view = new DataView(buffer);
+    const headerBytes = new Uint8Array(buffer, 0, 80);
+    const headerText = String.fromCharCode(...headerBytes);
+    expect(headerText.startsWith(headerMsg)).toBe(true);
+    for (const byte of headerBytes) {
+      expect(byte).toBeGreaterThanOrEqual(0x20);
+      expect(byte).toBeLessThanOrEqual(0x7e);
+    }
+
+    const triCount = view.getUint32(80, true);
+    expect(triCount).toBe(val.triangleCount);
+
+    // Verificar primera normal unitaria
+    const nx = view.getFloat32(84, true);
+    const ny = view.getFloat32(88, true);
+    const nz = view.getFloat32(92, true);
+    expect(Math.hypot(nx, ny, nz)).toBeCloseTo(1.0, 5);
+
+    box.dispose();
+  });
+
+  it('estima métricas PLA, genera instrucciones con M600 y empaqueta ZIP', async () => {
+    const baseShape = createRoundedRectShape(24, 24, 4);
+    const outerBase = extrudeShapeZ(baseShape, getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const outerCap = extrudeShapeZ(baseShape, getCapBaseHeightMm(DEFAULT_TOLERANCES), 0);
+
+    const baseGeometry = buildMxBaseFromOuterSolid(outerBase, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const capGeometry = buildMxCapFromOuterSolid(outerCap, DEFAULT_TOLERANCES);
+
+    const metrics = estimatePrintMetrics(baseGeometry, capGeometry, 0.45);
+    expect(metrics.volumeCm3).toBeGreaterThan(2);
+    expect(metrics.gramsPLA).toBeCloseTo(metrics.volumeCm3 * 1.24 * 0.45, 1);
+    expect(metrics.estimatedMinutesK1Max).toBeGreaterThan(5);
+
+    const colorLayers: ColorLayerSpec[] = [
+      { layerIndex: 0, label: 'Base tapa', colorHex: '#f8fafc', zStartMm: 0, zEndMm: 8.0, pauseLayerNumber: 1 },
+      { layerIndex: 1, label: 'Relieve rosa', colorHex: '#f472b6', zStartMm: 8.0, zEndMm: 9.2, pauseLayerNumber: 40 },
+      { layerIndex: 2, label: 'Detalles', colorHex: '#0ea5e9', zStartMm: 9.2, zEndMm: 10.0, pauseLayerNumber: 46 },
+    ];
+
+    const buildResult: ClickerBuildResult = {
+      baseGeometry,
+      capGeometry,
+      colorLayers,
+      estimatedVolumeCm3: metrics.volumeCm3,
+      estimatedGramsPLA: metrics.gramsPLA,
+      warnings: [],
+    };
+
+    const instructions = generateOrcaSlicerInstructions('Patita Kawaii', buildResult, DEFAULT_TOLERANCES);
+    expect(instructions).toContain('M600');
+    expect(instructions).toContain('Capa 40');
+    expect(instructions).toContain('Capa 46');
+    expect(instructions).toContain('Z = 8.00 mm');
+    expect(instructions).toContain('Z = 9.20 mm');
+    expect(instructions).toContain('Creality K1 Max');
+    expect(instructions).toContain('DESACTIVADOS');
+
+    const zipBlob = await exportClickerZipPack('Patita Kawaii', buildResult, DEFAULT_TOLERANCES);
+    expect(zipBlob.size).toBeGreaterThan(1000);
+
+    outerBase.dispose();
+    outerCap.dispose();
+    baseGeometry.dispose();
+    capGeometry.dispose();
+  });
+});

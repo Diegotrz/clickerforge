@@ -1,0 +1,1011 @@
+import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
+import { Grid, Html, OrbitControls } from '@react-three/drei';
+import * as THREE from 'three';
+import {
+  Box,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  MousePointerClick,
+  RotateCcw,
+  Scissors,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  ClickerBuildResult,
+  ColorLayerSpec,
+  SwitchTolerances,
+  ViewportViewMode,
+} from '../types/clicker';
+import {
+  SWITCH_MAX_TRAVEL_MM,
+  SWITCH_STEM_TOP_OFFSET_MM,
+  SwitchPreview3D,
+} from './SwitchPreview3D';
+
+export interface Viewport3DProps {
+  buildResult: ClickerBuildResult | null;
+  tolerances: SwitchTolerances;
+  viewMode: ViewportViewMode;
+  onViewModeChange: (mode: ViewportViewMode) => void;
+  isBuilding?: boolean;
+  baseColorHex?: string;
+}
+
+interface DimensionsMm {
+  x: number;
+  y: number;
+  z: number;
+}
+
+const DEFAULT_CAMERA_POS = new THREE.Vector3(58, 48, 58);
+const DEFAULT_TARGET_POS = new THREE.Vector3(0, 10, 0);
+const PLATE_TARGET_POS = new THREE.Vector3(0, 5, 0);
+const PLATE_CAMERA_POS = new THREE.Vector3(0, 92, 112);
+
+/**
+ * WebAudio synthesizer for a crisp tactile Cherry MX Blue "clicky" sound.
+ * Generates both downstroke snap + bottom-out thock and softer upstroke clack.
+ */
+function useMxBlueAudio() {
+  const ctxRef = useRef<AudioContext | null>(null);
+  const noiseBufferRef = useRef<AudioBuffer | null>(null);
+
+  const ensureContext = useCallback((): AudioContext | null => {
+    try {
+      if (typeof window === 'undefined') return null;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return null;
+
+      if (!ctxRef.current) {
+        ctxRef.current = new AudioCtx();
+      }
+      const ctx = ctxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+
+      if (!noiseBufferRef.current) {
+        const length = Math.floor(ctx.sampleRate * 0.05);
+        const buf = ctx.createBuffer(1, length, ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < length; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.004));
+        }
+        noiseBufferRef.current = buf;
+      }
+      return ctx;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const playDownstroke = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) return;
+      const ctx = ensureContext();
+      if (!ctx) return;
+
+      try {
+        const now = ctx.currentTime;
+
+        // 1. Crisp click-jacket snap (bandpass noise burst)
+        if (noiseBufferRef.current) {
+          const noise = ctx.createBufferSource();
+          noise.buffer = noiseBufferRef.current;
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'bandpass';
+          filter.frequency.setValueAtTime(3900, now);
+          filter.Q.setValueAtTime(2.6, now);
+          const gain = ctx.createGain();
+          gain.gain.setValueAtTime(0.32, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.016);
+          noise.connect(filter).connect(gain).connect(ctx.destination);
+          noise.start(now);
+          noise.stop(now + 0.02);
+        }
+
+        // 2. High tactile metallic ping
+        const ping = ctx.createOscillator();
+        ping.type = 'triangle';
+        ping.frequency.setValueAtTime(2550, now);
+        ping.frequency.exponentialRampToValueAtTime(820, now + 0.018);
+        const pingGain = ctx.createGain();
+        pingGain.gain.setValueAtTime(0.14, now);
+        pingGain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
+        ping.connect(pingGain).connect(ctx.destination);
+        ping.start(now);
+        ping.stop(now + 0.024);
+
+        // 3. Bottom-out plastic body "thock" slightly delayed (~18 ms)
+        const thock = ctx.createOscillator();
+        thock.type = 'sine';
+        thock.frequency.setValueAtTime(195, now + 0.016);
+        thock.frequency.exponentialRampToValueAtTime(88, now + 0.062);
+        const thockGain = ctx.createGain();
+        thockGain.gain.setValueAtTime(0.0001, now);
+        thockGain.gain.setValueAtTime(0.28, now + 0.016);
+        thockGain.gain.exponentialRampToValueAtTime(0.001, now + 0.072);
+        thock.connect(thockGain).connect(ctx.destination);
+        thock.start(now + 0.015);
+        thock.stop(now + 0.075);
+      } catch {
+        // Silently ignore audio errors
+      }
+    },
+    [ensureContext],
+  );
+
+  const playUpstroke = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) return;
+      const ctx = ensureContext();
+      if (!ctx) return;
+
+      try {
+        const now = ctx.currentTime;
+
+        if (noiseBufferRef.current) {
+          const noise = ctx.createBufferSource();
+          noise.buffer = noiseBufferRef.current;
+          const filter = ctx.createBiquadFilter();
+          filter.type = 'bandpass';
+          filter.frequency.setValueAtTime(2200, now);
+          filter.Q.setValueAtTime(1.8, now);
+          const gain = ctx.createGain();
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+          noise.connect(filter).connect(gain).connect(ctx.destination);
+          noise.start(now);
+          noise.stop(now + 0.022);
+        }
+
+        const clack = ctx.createOscillator();
+        clack.type = 'sine';
+        clack.frequency.setValueAtTime(275, now);
+        clack.frequency.exponentialRampToValueAtTime(125, now + 0.036);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.13, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+        clack.connect(gain).connect(ctx.destination);
+        clack.start(now);
+        clack.stop(now + 0.044);
+      } catch {
+        // Silently ignore audio errors
+      }
+    },
+    [ensureContext],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (ctxRef.current) {
+        void ctxRef.current.close().catch(() => {});
+        ctxRef.current = null;
+      }
+    };
+  }, []);
+
+  return { playDownstroke, playUpstroke };
+}
+
+/**
+ * Clones cap geometry as non-indexed and paints flat filament-change vertex colors
+ * matching buildResult.colorLayers by each triangle's Z centroid.
+ */
+function buildColoredCapGeometry(
+  source: THREE.BufferGeometry,
+  colorLayers: ColorLayerSpec[],
+): THREE.BufferGeometry {
+  const cloned = source.index ? source.toNonIndexed() : source.clone();
+  const pos = cloned.getAttribute('position');
+  const count = pos ? pos.count : 0;
+
+  if (count === 0) {
+    return cloned;
+  }
+
+  const sortedLayers = [...colorLayers].sort((a, b) => a.zStartMm - b.zStartMm);
+  const layerColors = sortedLayers.map((layer) => new THREE.Color(layer.colorHex || '#38bdf8'));
+  const fallbackColor = layerColors[0] ?? new THREE.Color('#38bdf8');
+  const colors = new Float32Array(count * 3);
+
+  for (let i = 0; i < count; i += 3) {
+    if (i + 2 >= count) break;
+    const zCentroid = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
+
+    let chosen = fallbackColor;
+    if (sortedLayers.length > 0) {
+      let matched = false;
+      for (let l = 0; l < sortedLayers.length; l++) {
+        const layer = sortedLayers[l];
+        const isLast = l === sortedLayers.length - 1;
+        if (
+          zCentroid >= layer.zStartMm - 0.02 &&
+          (zCentroid < layer.zEndMm + 0.001 || (isLast && zCentroid >= layer.zStartMm - 0.02))
+        ) {
+          chosen = layerColors[l];
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        if (zCentroid < sortedLayers[0].zStartMm) {
+          chosen = layerColors[0];
+        } else {
+          chosen = layerColors[layerColors.length - 1];
+        }
+      }
+    }
+
+    for (let v = 0; v < 3; v++) {
+      const idx = (i + v) * 3;
+      colors[idx] = chosen.r;
+      colors[idx + 1] = chosen.g;
+      colors[idx + 2] = chosen.b;
+    }
+  }
+
+  cloned.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  if (!cloned.getAttribute('normal')) {
+    cloned.computeVertexNormals();
+  }
+  cloned.computeBoundingBox();
+  return cloned;
+}
+
+function getGeometryMetrics(geometry: THREE.BufferGeometry | null): {
+  dims: DimensionsMm;
+  center: THREE.Vector3;
+  minZ: number;
+  maxZ: number;
+} | null {
+  if (!geometry) return null;
+  const pos = geometry.getAttribute('position');
+  if (!pos || pos.count === 0) return null;
+  if (!geometry.boundingBox) {
+    geometry.computeBoundingBox();
+  }
+  const box = geometry.boundingBox;
+  if (!box) return null;
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  return {
+    dims: { x: size.x, y: size.y, z: size.z },
+    center,
+    minZ: box.min.z,
+    maxZ: box.max.z,
+  };
+}
+
+interface SceneContentProps {
+  buildResult: ClickerBuildResult | null;
+  tolerances: SwitchTolerances;
+  viewMode: ViewportViewMode;
+  baseColorHex: string;
+  explodedRatio: number;
+  sectionOffsetMm: number;
+  pressTriggerCount: number;
+  soundEnabled: boolean;
+  resetCameraSignal: number;
+  onCapClick: () => void;
+  playDownstroke: (enabled: boolean) => void;
+  playUpstroke: (enabled: boolean) => void;
+}
+
+function SceneContent({
+  buildResult,
+  tolerances,
+  viewMode,
+  baseColorHex,
+  explodedRatio,
+  sectionOffsetMm,
+  pressTriggerCount,
+  soundEnabled,
+  resetCameraSignal,
+  onCapClick,
+  playDownstroke,
+  playUpstroke,
+}: SceneContentProps) {
+  const { camera } = useThree();
+  const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
+  const [capHovered, setCapHovered] = useState(false);
+  const [pressOffsetMm, setPressOffsetMm] = useState(0);
+
+  // Set initial OrbitControls target once so re-renders never override user camera panning
+  useEffect(() => {
+    if (controlsRef.current) {
+      controlsRef.current.target.copy(DEFAULT_TARGET_POS);
+      controlsRef.current.update();
+    }
+  }, []);
+
+  // Camera smooth transition state
+  const camTransitionRef = useRef<{
+    active: boolean;
+    goalPos: THREE.Vector3;
+    goalTarget: THREE.Vector3;
+  }>({
+    active: false,
+    goalPos: DEFAULT_CAMERA_POS.clone(),
+    goalTarget: DEFAULT_TARGET_POS.clone(),
+  });
+
+  // Click animation timeline state (crisp press + spring rebound)
+  const clickAnimRef = useRef<{
+    active: boolean;
+    elapsed: number;
+    upstrokePlayed: boolean;
+  }>({
+    active: false,
+    elapsed: 0,
+    upstrokePlayed: false,
+  });
+
+  const lastTriggerRef = useRef(pressTriggerCount);
+  useEffect(() => {
+    if (pressTriggerCount > lastTriggerRef.current) {
+      lastTriggerRef.current = pressTriggerCount;
+      clickAnimRef.current = {
+        active: true,
+        elapsed: 0,
+        upstrokePlayed: false,
+      };
+      playDownstroke(soundEnabled);
+    }
+  }, [pressTriggerCount, playDownstroke, soundEnabled]);
+
+  useEffect(() => {
+    document.body.style.cursor = capHovered ? 'pointer' : '';
+    return () => {
+      document.body.style.cursor = '';
+    };
+  }, [capHovered]);
+
+  // Smoothly reframe on explicit camera reset or when switching to/from OrcaSlicer plate
+  const prevViewModeRef = useRef<ViewportViewMode>(viewMode);
+  useEffect(() => {
+    if (viewMode === 'plate' && prevViewModeRef.current !== 'plate') {
+      camTransitionRef.current = {
+        active: true,
+        goalPos: PLATE_CAMERA_POS.clone(),
+        goalTarget: PLATE_TARGET_POS.clone(),
+      };
+    } else if (viewMode !== 'plate' && prevViewModeRef.current === 'plate') {
+      camTransitionRef.current = {
+        active: true,
+        goalPos: DEFAULT_CAMERA_POS.clone(),
+        goalTarget: DEFAULT_TARGET_POS.clone(),
+      };
+    }
+    prevViewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (resetCameraSignal === 0) return;
+    const isPlate = viewMode === 'plate';
+    camTransitionRef.current = {
+      active: true,
+      goalPos: (isPlate ? PLATE_CAMERA_POS : DEFAULT_CAMERA_POS).clone(),
+      goalTarget: (isPlate ? PLATE_TARGET_POS : DEFAULT_TARGET_POS).clone(),
+    };
+  }, [resetCameraSignal, viewMode]);
+
+  useFrame((_, rawDelta) => {
+    const dt = Math.min(rawDelta, 0.05);
+
+    // 1. Click travel animation (0 -> 4.0 mm -> elastic rebound -> 0)
+    const anim = clickAnimRef.current;
+    if (anim.active) {
+      anim.elapsed += dt;
+      const t = anim.elapsed;
+      const downDuration = 0.052;
+      const holdDuration = 0.04;
+      const upDuration = 0.165;
+
+      let nextOffset = 0;
+      if (t < downDuration) {
+        // Fast crisp press-down (ease-in-quad to mimic tactile break)
+        const p = t / downDuration;
+        nextOffset = SWITCH_MAX_TRAVEL_MM * (p * p * (1.25 - 0.25 * p));
+      } else if (t < downDuration + holdDuration) {
+        nextOffset = SWITCH_MAX_TRAVEL_MM;
+      } else if (t < downDuration + holdDuration + upDuration) {
+        if (!anim.upstrokePlayed) {
+          anim.upstrokePlayed = true;
+          playUpstroke(soundEnabled);
+        }
+        const p = (t - downDuration - holdDuration) / upDuration;
+        // Damped spring overshoot return
+        const decay = Math.exp(-5.4 * p);
+        const wave = Math.cos(p * Math.PI * 1.45);
+        nextOffset = Math.max(0, SWITCH_MAX_TRAVEL_MM * decay * wave);
+      } else {
+        anim.active = false;
+        nextOffset = 0;
+        setPressOffsetMm(0);
+        return;
+      }
+
+      setPressOffsetMm((prev) => (Math.abs(prev - nextOffset) > 0.004 ? nextOffset : prev));
+    }
+
+    // 2. Camera reset/mode lerp
+    const trans = camTransitionRef.current;
+    if (trans.active && controlsRef.current) {
+      const alpha = 1 - Math.exp(-dt * 8);
+      camera.position.lerp(trans.goalPos, alpha);
+      controlsRef.current.target.lerp(trans.goalTarget, alpha);
+      controlsRef.current.update();
+      if (
+        camera.position.distanceTo(trans.goalPos) < 0.25 &&
+        controlsRef.current.target.distanceTo(trans.goalTarget) < 0.25
+      ) {
+        camera.position.copy(trans.goalPos);
+        controlsRef.current.target.copy(trans.goalTarget);
+        controlsRef.current.update();
+        trans.active = false;
+      }
+    }
+  });
+
+  // Build vertex-colored cap geometry copy and dispose cleanly on change/unmount
+  const coloredCapGeometry = useMemo(() => {
+    if (!buildResult?.capGeometry) return null;
+    return buildColoredCapGeometry(buildResult.capGeometry, buildResult.colorLayers);
+  }, [buildResult?.capGeometry, buildResult?.colorLayers]);
+
+  useEffect(() => {
+    return () => {
+      coloredCapGeometry?.dispose();
+    };
+  }, [coloredCapGeometry]);
+
+  // Reuse a single clipping plane instance and update its constant smoothly during drag
+  const clippingPlane = useMemo(() => new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0), []);
+  useEffect(() => {
+    clippingPlane.constant = sectionOffsetMm;
+  }, [clippingPlane, sectionOffsetMm]);
+
+  const activeClippingPlanes = useMemo(() => {
+    return viewMode === 'section' ? [clippingPlane] : [];
+  }, [viewMode, clippingPlane]);
+
+  // Materials with DoubleSide in section view so interior wall thickness is solid & readable
+  const baseMaterial = useMemo(() => {
+    return new THREE.MeshStandardMaterial({
+      color: baseColorHex || '#334155',
+      roughness: 0.62,
+      metalness: 0.08,
+      clippingPlanes: activeClippingPlanes,
+      clipShadows: true,
+      side: viewMode === 'section' ? THREE.DoubleSide : THREE.FrontSide,
+    });
+  }, [baseColorHex, activeClippingPlanes, viewMode]);
+
+  const capMaterial = useMemo(() => {
+    return new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.44,
+      metalness: 0.04,
+      clippingPlanes: activeClippingPlanes,
+      clipShadows: true,
+      side: viewMode === 'section' ? THREE.DoubleSide : THREE.FrontSide,
+    });
+  }, [activeClippingPlanes, viewMode]);
+
+  useEffect(() => {
+    return () => {
+      baseMaterial.dispose();
+      capMaterial.dispose();
+    };
+  }, [baseMaterial, capMaterial]);
+
+  // Dashed alignment guide line for exploded view
+  const guideLineGeo = useMemo(() => {
+    const geo = new THREE.BufferGeometry();
+    const pts = [new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 72)];
+    geo.setFromPoints(pts);
+    return geo;
+  }, []);
+
+  const guideLineMat = useMemo(() => {
+    return new THREE.LineDashedMaterial({
+      color: '#38bdf8',
+      dashSize: 1.6,
+      gapSize: 1.6,
+      transparent: true,
+      opacity: 0.45,
+    });
+  }, []);
+
+  const guideLineObject = useMemo(() => {
+    const line = new THREE.Line(guideLineGeo, guideLineMat);
+    line.computeLineDistances();
+    return line;
+  }, [guideLineGeo, guideLineMat]);
+
+  useEffect(() => {
+    return () => {
+      guideLineGeo.dispose();
+      guideLineMat.dispose();
+    };
+  }, [guideLineGeo, guideLineMat]);
+
+  // Calculate assembly Z positions (in mm, Z-up)
+  const baseMetrics = useMemo(
+    () => getGeometryMetrics(buildResult?.baseGeometry ?? null),
+    [buildResult?.baseGeometry],
+  );
+  const capMetrics = useMemo(() => getGeometryMetrics(coloredCapGeometry), [coloredCapGeometry]);
+
+  const baseHeightMm =
+    baseMetrics?.dims.z ?? 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm;
+
+  // Seat the cap skirt right where the switch '+' cross tip inserts cleanly into the stem cavity
+  const capSeatZ = baseHeightMm + (SWITCH_STEM_TOP_OFFSET_MM - Math.min(tolerances.stemDepthMm, 4.0));
+
+  // Exploded separations
+  const switchLiftMm = viewMode === 'exploded' ? explodedRatio * 22 : 0;
+  const capLiftMm = viewMode === 'exploded' ? explodedRatio * 46 : 0;
+
+  // Side-by-side layout for OrcaSlicer plate mode
+  const plateGapMm = 14;
+  const baseWidthX = baseMetrics?.dims.x ?? 32;
+  const capWidthX = capMetrics?.dims.x ?? 32;
+  const totalPlateSpan = baseWidthX + plateGapMm + capWidthX;
+
+  const basePos: [number, number, number] =
+    viewMode === 'plate'
+      ? [-totalPlateSpan / 2 + baseWidthX / 2 - (baseMetrics?.center.x ?? 0), -(baseMetrics?.center.y ?? 0), 0]
+      : [0, 0, 0];
+
+  const capPos: [number, number, number] =
+    viewMode === 'plate'
+      ? [
+          totalPlateSpan / 2 - capWidthX / 2 - (capMetrics?.center.x ?? 0),
+          -(capMetrics?.center.y ?? 0),
+          0,
+        ]
+      : [0, 0, capSeatZ + capLiftMm - pressOffsetMm];
+
+  const switchPosZ = baseHeightMm + switchLiftMm;
+  const effectivePressMm = viewMode === 'plate' ? 0 : pressOffsetMm;
+
+  const handleCapPointerDown = (e: ThreeEvent<PointerEvent>) => {
+    e.stopPropagation();
+    if (viewMode === 'plate') return;
+    onCapClick();
+  };
+
+  return (
+    <>
+      <color attach="background" args={['#0b1120']} />
+      <fog attach="fog" args={['#0b1120', 180, 420]} />
+
+      {/* 3-Point Studio CAD Lighting */}
+      <hemisphereLight args={['#dbeafe', '#1e293b', 0.65]} />
+      <ambientLight intensity={0.28} />
+
+      {/* Key light with soft shadows */}
+      <directionalLight
+        position={[70, 105, 65]}
+        intensity={1.55}
+        color="#f8fafc"
+        castShadow
+        shadow-mapSize-width={1024}
+        shadow-mapSize-height={1024}
+        shadow-camera-near={20}
+        shadow-camera-far={280}
+        shadow-camera-left={-70}
+        shadow-camera-right={70}
+        shadow-camera-top={70}
+        shadow-camera-bottom={-70}
+        shadow-bias={-0.0004}
+      />
+
+      {/* Cool rim light (accent edge definition) */}
+      <directionalLight position={[-65, 42, -58]} intensity={0.85} color="#38bdf8" />
+
+      {/* Gentle fill light */}
+      <directionalLight position={[-50, 26, 55]} intensity={0.45} color="#e2e8f0" />
+
+      {/* Creality K1 Max Build Plate Grid (10 mm minor / 50 mm major) */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.04, 0]} receiveShadow>
+        <planeGeometry args={[300, 300]} />
+        <meshStandardMaterial color="#0f172a" roughness={0.92} metalness={0.05} />
+      </mesh>
+      <Grid
+        position={[0, 0, 0]}
+        args={[300, 300]}
+        cellSize={10}
+        cellThickness={0.55}
+        cellColor="#1e293b"
+        sectionSize={50}
+        sectionThickness={1.15}
+        sectionColor="#334155"
+        fadeDistance={240}
+        fadeStrength={1.2}
+        infiniteGrid={false}
+      />
+
+      {/* Subtle plate scale markers (0, 50mm axes) */}
+      <group position={[0, 0.02, 0]}>
+        <mesh position={[25, 0, 0]}>
+          <boxGeometry args={[50, 0.06, 0.35]} />
+          <meshBasicMaterial color="#ef4444" transparent opacity={0.55} />
+        </mesh>
+        <mesh position={[0, 0, -25]}>
+          <boxGeometry args={[0.35, 0.06, 50]} />
+          <meshBasicMaterial color="#22c55e" transparent opacity={0.55} />
+        </mesh>
+      </group>
+
+      {/* Section plane guide outline (visible only in section mode) */}
+      {viewMode === 'section' && (
+        <mesh position={[sectionOffsetMm, 18, 0]} rotation={[0, Math.PI / 2, 0]}>
+          <planeGeometry args={[58, 42]} />
+          <meshBasicMaterial
+            color="#38bdf8"
+            transparent
+            opacity={0.09}
+            side={THREE.DoubleSide}
+            depthWrite={false}
+          />
+        </mesh>
+      )}
+
+      {/* === Z-UP CAD ASSEMBLY GROUP (+Z becomes world +Y) === */}
+      <group rotation={[-Math.PI / 2, 0, 0]} name="clicker-z-up-root">
+        {/* Base mesh (always resting at Z = 0) */}
+        {buildResult?.baseGeometry && (
+          <mesh
+            geometry={buildResult.baseGeometry}
+            material={baseMaterial}
+            position={basePos}
+            castShadow
+            receiveShadow
+            name="clicker-base"
+          />
+        )}
+
+        {/* Blue MX Switch inside socket (hidden in OrcaSlicer plate mode) */}
+        {viewMode !== 'plate' && (
+          <SwitchPreview3D
+            tolerances={tolerances}
+            pressOffsetMm={effectivePressMm}
+            positionZ={switchPosZ}
+            clippingPlanes={activeClippingPlanes}
+          />
+        )}
+
+        {/* Cap mesh (vertex-colored filament layers, clickable to test click!) */}
+        {coloredCapGeometry && (
+          <mesh
+            geometry={coloredCapGeometry}
+            material={capMaterial}
+            position={capPos}
+            castShadow
+            receiveShadow
+            onPointerDown={handleCapPointerDown}
+            onPointerOver={(e) => {
+              if (viewMode === 'plate') return;
+              e.stopPropagation();
+              setCapHovered(true);
+            }}
+            onPointerOut={() => setCapHovered(false)}
+            name="clicker-cap"
+          />
+        )}
+
+        {/* Exploded view vertical centerline guide */}
+        {viewMode === 'exploded' && explodedRatio > 0.05 && (
+          <primitive object={guideLineObject} />
+        )}
+
+        {/* OrcaSlicer print orientation labels */}
+        {viewMode === 'plate' && baseMetrics && (
+          <Html
+            position={[
+              basePos[0] + baseMetrics.center.x,
+              -baseMetrics.dims.y / 2 - 5.5,
+              1.5,
+            ]}
+            center
+            distanceFactor={95}
+          >
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-slate-600/80 bg-slate-900/90 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-slate-200 shadow-lg backdrop-blur">
+              BASE · Z=0
+            </div>
+          </Html>
+        )}
+
+        {viewMode === 'plate' && capMetrics && (
+          <Html
+            position={[
+              capPos[0] + capMetrics.center.x,
+              -capMetrics.dims.y / 2 - 5.5,
+              1.5,
+            ]}
+            center
+            distanceFactor={95}
+          >
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-sky-500/60 bg-slate-900/90 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-sky-300 shadow-lg backdrop-blur">
+              TAPA · BOCA ARRIBA
+            </div>
+          </Html>
+        )}
+      </group>
+
+      <OrbitControls
+        ref={controlsRef}
+        makeDefault
+        enableDamping
+        dampingFactor={0.08}
+        minDistance={18}
+        maxDistance={260}
+        maxPolarAngle={Math.PI * 0.62}
+        onStart={() => {
+          camTransitionRef.current.active = false;
+        }}
+      />
+    </>
+  );
+}
+
+const VIEW_MODES: Array<{
+  id: ViewportViewMode;
+  label: string;
+  icon: typeof Box;
+}> = [
+  { id: 'assembled', label: 'Ensamblado', icon: Box },
+  { id: 'exploded', label: 'Explotada', icon: Layers },
+  { id: 'section', label: 'Corte', icon: Scissors },
+  { id: 'plate', label: 'Placa K1 Max', icon: LayoutGrid },
+];
+
+export function Viewport3D({
+  buildResult,
+  tolerances,
+  viewMode,
+  onViewModeChange,
+  isBuilding = false,
+  baseColorHex = '#334155',
+}: Viewport3DProps) {
+  const [explodedPercent, setExplodedPercent] = useState(65);
+  const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [clickCount, setClickCount] = useState(0);
+  const [pressTriggerCount, setPressTriggerCount] = useState(0);
+  const [resetCameraSignal, setResetCameraSignal] = useState(0);
+
+  const { playDownstroke, playUpstroke } = useMxBlueAudio();
+
+  const triggerClick = useCallback(() => {
+    setClickCount((prev) => prev + 1);
+    setPressTriggerCount((prev) => prev + 1);
+  }, []);
+
+  const baseMetrics = useMemo(
+    () => getGeometryMetrics(buildResult?.baseGeometry ?? null),
+    [buildResult?.baseGeometry],
+  );
+  const capMetrics = useMemo(
+    () => getGeometryMetrics(buildResult?.capGeometry ?? null),
+    [buildResult?.capGeometry],
+  );
+
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-[#0b1120] select-none">
+      {/* Subtle studio vignette */}
+      <div
+        className="pointer-events-none absolute inset-0 z-0"
+        style={{
+          background:
+            'radial-gradient(ellipse at 50% 42%, rgba(30, 58, 138, 0.14) 0%, rgba(11, 17, 32, 0) 68%)',
+        }}
+      />
+
+      {/* 3D Canvas */}
+      <Canvas
+        shadows
+        dpr={[1, 2]}
+        camera={{
+          position: [DEFAULT_CAMERA_POS.x, DEFAULT_CAMERA_POS.y, DEFAULT_CAMERA_POS.z],
+          fov: 35,
+          near: 0.5,
+          far: 1200,
+        }}
+        gl={{
+          localClippingEnabled: true,
+          antialias: true,
+          preserveDrawingBuffer: false,
+        }}
+        className="relative z-10 h-full w-full"
+      >
+        <SceneContent
+          buildResult={buildResult}
+          tolerances={tolerances}
+          viewMode={viewMode}
+          baseColorHex={baseColorHex}
+          explodedRatio={explodedPercent / 100}
+          sectionOffsetMm={sectionOffsetMm}
+          pressTriggerCount={pressTriggerCount}
+          soundEnabled={soundEnabled}
+          resetCameraSignal={resetCameraSignal}
+          onCapClick={triggerClick}
+          playDownstroke={playDownstroke}
+          playUpstroke={playUpstroke}
+        />
+      </Canvas>
+
+      {/* Top Floating View Mode Toolbar */}
+      <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
+        <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-slate-700/70 bg-slate-900/80 p-1 shadow-xl backdrop-blur-md">
+          {VIEW_MODES.map(({ id, label, icon: Icon }) => {
+            const active = viewMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onViewModeChange(id)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
+                  active
+                    ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50 shadow-sm'
+                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Right Quick Controls */}
+        <div className="pointer-events-auto flex items-center gap-1.5">
+          {isBuilding && (
+            <div className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-slate-900/85 px-2.5 py-1.5 text-xs font-medium text-sky-300 shadow-lg backdrop-blur-md">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>Construyendo...</span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setSoundEnabled((prev) => !prev)}
+            title={soundEnabled ? 'Silenciar click MX Azul' : 'Activar audio MX Azul'}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border backdrop-blur-md transition-colors ${
+              soundEnabled
+                ? 'border-slate-700/80 bg-slate-900/80 text-sky-300 hover:bg-slate-800'
+                : 'border-slate-700/60 bg-slate-900/70 text-slate-500 hover:bg-slate-800 hover:text-slate-300'
+            }`}
+          >
+            {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setResetCameraSignal((n) => n + 1)}
+            title="Resetear cámara"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700/80 bg-slate-900/80 text-slate-300 backdrop-blur-md transition-colors hover:bg-slate-800 hover:text-white"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Empty state overlay */}
+      {!buildResult && !isBuilding && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+          <div className="rounded-xl border border-slate-700/70 bg-slate-900/85 px-5 py-3 text-sm text-slate-300 shadow-xl backdrop-blur-md">
+            Selecciona una plantilla o carga un archivo para generar tu clicker MX.
+          </div>
+        </div>
+      )}
+
+      {/* Mode-specific Contextual Sliders (Exploded / Section) */}
+      {viewMode === 'exploded' && (
+        <div className="absolute right-1/2 bottom-16 z-20 flex w-72 max-w-[90%] translate-x-1/2 items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/85 px-3.5 py-2 shadow-xl backdrop-blur-md">
+          <Layers className="h-4 w-4 shrink-0 text-sky-400" />
+          <div className="flex flex-1 flex-col gap-0.5">
+            <div className="flex justify-between text-[11px] text-slate-300">
+              <span>Separación</span>
+              <span className="font-mono text-sky-300">{explodedPercent}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={explodedPercent}
+              onChange={(e) => setExplodedPercent(Number(e.target.value))}
+              className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-700 accent-sky-400"
+            />
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'section' && (
+        <div className="absolute right-1/2 bottom-16 z-20 flex w-80 max-w-[92%] translate-x-1/2 items-center gap-3 rounded-xl border border-sky-500/40 bg-slate-900/85 px-3.5 py-2 shadow-xl backdrop-blur-md">
+          <Scissors className="h-4 w-4 shrink-0 text-sky-400" />
+          <div className="flex flex-1 flex-col gap-0.5">
+            <div className="flex justify-between text-[11px] text-slate-300">
+              <span>Plano de corte X</span>
+              <span className="font-mono text-sky-300">
+                {sectionOffsetMm >= 0 ? `+${sectionOffsetMm.toFixed(1)}` : sectionOffsetMm.toFixed(1)}{' '}
+                mm
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-20}
+              max={20}
+              step={0.5}
+              value={sectionOffsetMm}
+              onChange={(e) => setSectionOffsetMm(Number(e.target.value))}
+              className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-700 accent-sky-400"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setSectionOffsetMm(0)}
+            className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white"
+          >
+            0
+          </button>
+        </div>
+      )}
+
+      {/* Bottom Floating Bar: Dimensions HUD + "Probar Click" Action */}
+      <div className="pointer-events-none absolute right-3 bottom-3 left-3 z-20 flex flex-wrap items-end justify-between gap-2">
+        {/* Discreet CAD Dimensions HUD */}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-700/70 bg-slate-900/80 px-3 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
+          <div className="flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-slate-400" />
+            <span className="text-slate-400">Base:</span>
+            <span className="font-mono text-slate-100">
+              {baseMetrics
+                ? `${baseMetrics.dims.x.toFixed(1)}×${baseMetrics.dims.y.toFixed(1)}×${baseMetrics.dims.z.toFixed(1)} mm`
+                : '—'}
+            </span>
+          </div>
+          <span className="hidden h-3 w-px bg-slate-700 sm:inline-block" />
+          <div className="flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-sky-400" />
+            <span className="text-slate-400">Tapa:</span>
+            <span className="font-mono text-slate-100">
+              {capMetrics
+                ? `${capMetrics.dims.x.toFixed(1)}×${capMetrics.dims.y.toFixed(1)}×${capMetrics.dims.z.toFixed(1)} mm`
+                : '—'}
+            </span>
+          </div>
+          <span className="hidden h-3 w-px bg-slate-700 sm:inline-block" />
+          <div className="flex items-center gap-1">
+            <span className="text-slate-400">Clicks:</span>
+            <span className="font-mono font-semibold text-sky-300">{clickCount}</span>
+          </div>
+        </div>
+
+        {/* Prominent "Probar Click" Simulator Button */}
+        <button
+          type="button"
+          onClick={triggerClick}
+          disabled={!buildResult || viewMode === 'plate'}
+          className="pointer-events-auto flex items-center gap-2 rounded-xl border border-sky-400/50 bg-sky-500/90 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-sky-500/20 backdrop-blur-md transition-all hover:bg-sky-400 active:scale-95 disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-slate-800/80 disabled:text-slate-500 disabled:shadow-none"
+        >
+          <MousePointerClick className="h-4 w-4" />
+          <span>Probar Click</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export default Viewport3D;
