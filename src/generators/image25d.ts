@@ -11,6 +11,7 @@ import {
 } from '../cad/csgOps';
 import {
   SWITCH_CHAMBER_EXTRA_MM,
+  attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
   createRoundedRectShape,
@@ -410,12 +411,13 @@ export function buildImage25DClickerFromGrid(
     }
   }
 
-  const capGeometry =
+  const mergedCap =
     reliefGeos.length > 0 ? mergeGeometriesClean([capBody, ...reliefGeos]) : capBody;
   if (reliefGeos.length > 0) {
     capBody.dispose();
     for (const g of reliefGeos) g.dispose();
   }
+  const capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring);
 
   const baseCheck = validateGeometry(baseGeometry);
   const capCheck = validateGeometry(capGeometry);

@@ -5,6 +5,8 @@ import { csgSubtract, csgUnion, mergeGeometriesClean, normalizeGeometryForCSG } 
 export const BASE_FLOOR_THICKNESS_MM = 1.6;
 export const CAP_ROOF_THICKNESS_MM = 2.2;
 export const SWITCH_CHAMBER_EXTRA_MM = 0.8;
+export const HIDDEN_SWITCH_POCKET_DEPTH_MM = 6.6;
+export const HIDDEN_BASE_FLOOR_MM = 1.4;
 
 const SOCKET_OVERLAP_MM = 0.05;
 const SOCKET_TOP_PROTRUSION_MM = 2.0;
@@ -14,11 +16,25 @@ const CROSS_BOTTOM_OVERLAP_MM = 0.5;
 const STEM_ROOF_OVERLAP_MM = 0.2;
 
 /**
- * Altura total de la base MX: piso cerrado (1.6 mm) + cámara inferior + labio de anclaje.
+ * Altura total de la base MX estándar: piso cerrado (1.6 mm) + cámara inferior + labio de anclaje.
  * Default: 1.6 + 9.5 + 1.5 = 12.60 mm.
  */
 export function getBaseHeightMm(tolerances: SwitchTolerances): number {
   return BASE_FLOOR_THICKNESS_MM + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm;
+}
+
+/**
+ * Altura mínima total de la base MX para switch 100% oculto:
+ * pozo superior (6.6 mm) + labio de anclaje (1.5 mm) + cámara inferior (9.5 mm) + piso (1.4 mm).
+ * Default: 19.00 mm.
+ */
+export function getHiddenBaseHeightMm(tolerances: SwitchTolerances): number {
+  return (
+    HIDDEN_SWITCH_POCKET_DEPTH_MM +
+    tolerances.plateThicknessMm +
+    tolerances.innerCavityDepthMm +
+    HIDDEN_BASE_FLOOR_MM
+  );
 }
 
 /**
@@ -155,16 +171,62 @@ export function createMxSocketCutoutGeometry(
 }
 
 /**
+ * Sólido de recorte escalonado de 3 niveles para ocultar el switch MX 100% dentro de la base:
+ * 1. Pozo superior recto `(socketSizeMm + 0.8)²` bajando 6.6 mm bajo el plano de corte.
+ * 2. Labio de anclaje `socketSizeMm²` con grosor `plateThicknessMm`.
+ * 3. Cámara inferior `(socketSizeMm + 0.8)²` de profundidad `innerCavityDepthMm` para clips/pines.
+ */
+export function createMxHiddenSocketCutoutGeometry(
+  tolerances: SwitchTolerances,
+  baseTopZMm?: number,
+): THREE.BufferGeometry {
+  const minHiddenHeight = getHiddenBaseHeightMm(tolerances);
+  const topZ = Math.max(minHiddenHeight, baseTopZMm ?? minHiddenHeight);
+  const plateTopZ = topZ - HIDDEN_SWITCH_POCKET_DEPTH_MM;
+  const chamberTopZ = plateTopZ - tolerances.plateThicknessMm;
+  const chamberBottomZ = chamberTopZ - tolerances.innerCavityDepthMm;
+  const wideSize = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM;
+
+  const upperPocket = createCenteredBoxZ(
+    wideSize,
+    wideSize,
+    plateTopZ,
+    topZ + SOCKET_TOP_PROTRUSION_MM,
+  );
+  const plateSlot = createCenteredBoxZ(
+    tolerances.socketSizeMm,
+    tolerances.socketSizeMm,
+    chamberTopZ - SOCKET_OVERLAP_MM,
+    plateTopZ + SOCKET_OVERLAP_MM,
+  );
+  const lowerChamber = createCenteredBoxZ(
+    wideSize,
+    wideSize,
+    chamberBottomZ,
+    chamberTopZ,
+  );
+
+  const upperAndSlot = csgUnion(upperPocket, plateSlot);
+  upperPocket.dispose();
+  plateSlot.dispose();
+
+  const combined = csgUnion(upperAndSlot, lowerChamber);
+  upperAndSlot.dispose();
+  lowerChamber.dispose();
+  return combined;
+}
+
+/**
  * Genera la argolla de llavero apoyada plana en Z = 0, altura `Math.min(baseHeightMm, 6.4)`,
  * chaflán suave y solapada 2.5 mm dentro de la pared según `position`.
- * Devuelve `null` si `!keyring.enabled`.
+ * Devuelve `null` si `!keyring.enabled` o si `keyring.position === 'crown'` (va en la tapa).
  */
 export function createKeyringGeometry(
   keyring: KeyringConfig,
   halfExtents: { x: number; y: number },
   baseHeightMm: number,
 ): THREE.BufferGeometry | null {
-  if (!keyring.enabled) {
+  if (!keyring.enabled || keyring.position === 'crown') {
     return null;
   }
 
@@ -219,15 +281,106 @@ export function createKeyringGeometry(
 }
 
 /**
+ * Crea una argolla vertical para la coronilla (`Cabeza ↑Z`) incrustada ~2.5 mm
+ * en el centroide superior de la tapa. Devuelve `null` si no aplica.
+ */
+export function createCrownKeyringGeometry(
+  keyring: KeyringConfig,
+  capGeometry: THREE.BufferGeometry,
+): THREE.BufferGeometry | null {
+  if (!keyring.enabled || keyring.position !== 'crown') {
+    return null;
+  }
+
+  capGeometry.computeBoundingBox();
+  const box = capGeometry.boundingBox;
+  if (!box || box.isEmpty()) {
+    return null;
+  }
+
+  const totalH = Math.max(0.1, box.max.z - box.min.z);
+  const topBandZ = box.max.z - Math.min(2.2, totalH * 0.12);
+  const posAttr = capGeometry.getAttribute('position');
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+
+  if (posAttr) {
+    for (let i = 0; i < posAttr.count; i++) {
+      const z = posAttr.getZ(i);
+      if (z >= topBandZ) {
+        sumX += posAttr.getX(i);
+        sumY += posAttr.getY(i);
+        count++;
+      }
+    }
+  }
+
+  const topCx = count >= 3 ? sumX / count : (box.min.x + box.max.x) / 2;
+  const topCy = count >= 3 ? sumY / count : (box.min.y + box.max.y) / 2;
+
+  const thickness = Math.min(Math.max(2.6, keyring.wallThicknessMm * 1.4), 4.6);
+  const innerR = Math.max(1.2, keyring.innerDiameterMm / 2);
+  const wallT = Math.max(1.3, keyring.wallThicknessMm);
+  const outerR = innerR + wallT;
+  const holeClearance = 0.6;
+  const holeCenterY = innerR + holeClearance;
+  const backY = -KEYRING_WALL_OVERLAP_MM;
+
+  const lugShape = new THREE.Shape();
+  lugShape.moveTo(-outerR, backY);
+  lugShape.lineTo(outerR, backY);
+  lugShape.lineTo(outerR, holeCenterY);
+  lugShape.absarc(0, holeCenterY, outerR, 0, Math.PI, false);
+  lugShape.lineTo(-outerR, backY);
+  lugShape.closePath();
+
+  const holePath = new THREE.Path();
+  holePath.absarc(0, holeCenterY, innerR, 0, Math.PI * 2, true);
+  lugShape.holes.push(holePath);
+
+  const ringBevel = {
+    enabled: true,
+    thickness: Math.min(0.32, thickness * 0.12),
+    size: 0.2,
+    segments: 1,
+  };
+  const crownGeo = extrudeShapeZ(lugShape, thickness, -thickness / 2, ringBevel);
+  // Girar para que la argolla salga vertical en el plano XZ hacia +Z
+  crownGeo.rotateX(Math.PI / 2);
+  crownGeo.translate(topCx, topCy, box.max.z);
+  return normalizeGeometryForCSG(crownGeo);
+}
+
+/**
+ * Si `keyring.enabled && keyring.position === 'crown'`, une la argolla vertical en la coronilla
+ * de `capGeometry` y devuelve el sólido resultante (liberando la geometría de entrada).
+ */
+export function attachCrownKeyringIfNeeded(
+  capGeometry: THREE.BufferGeometry,
+  keyring: KeyringConfig,
+): THREE.BufferGeometry {
+  const crown = createCrownKeyringGeometry(keyring, capGeometry);
+  if (!crown) {
+    return capGeometry;
+  }
+  const united = csgUnion(capGeometry, crown);
+  capGeometry.dispose();
+  crown.dispose();
+  return normalizeGeometryForCSG(united);
+}
+
+/**
  * Construye una base MX lista para OrcaSlicer a partir de un sólido exterior:
  * 1. Apoya el sólido en Z = 0.
- * 2. Une la argolla de llavero si está habilitada.
- * 3. Sustrae el recorte escalonado del socket MX dejando el piso cerrado de 1.6 mm.
+ * 2. Une la argolla de llavero si está habilitada (y no es `'crown'`).
+ * 3. Sustrae el recorte escalonado del socket MX (estándar o `'hidden'` hundido 6.6 mm).
  */
 export function buildMxBaseFromOuterSolid(
   outerBaseSolid: THREE.BufferGeometry,
   tolerances: SwitchTolerances,
   keyring: KeyringConfig,
+  options?: { switchStyle?: 'hidden' | 'compact' },
 ): THREE.BufferGeometry {
   const solid = normalizeGeometryForCSG(outerBaseSolid);
   solid.computeBoundingBox();
@@ -237,12 +390,14 @@ export function buildMxBaseFromOuterSolid(
     solid.computeBoundingBox();
   }
 
-  const box = solid.boundingBox ?? new THREE.Box3(new THREE.Vector3(-12, -12, 0), new THREE.Vector3(12, 12, getBaseHeightMm(tolerances)));
+  const isHidden = options?.switchStyle === 'hidden';
+  const minHeight = isHidden ? getHiddenBaseHeightMm(tolerances) : getBaseHeightMm(tolerances);
+  const box = solid.boundingBox ?? new THREE.Box3(new THREE.Vector3(-12, -12, 0), new THREE.Vector3(12, 12, minHeight));
   const halfExtents = {
     x: Math.max((box.max.x - box.min.x) / 2, 1),
     y: Math.max((box.max.y - box.min.y) / 2, 1),
   };
-  const baseHeightMm = Math.max(box.max.z - box.min.z, getBaseHeightMm(tolerances));
+  const baseHeightMm = Math.max(box.max.z - box.min.z, minHeight);
 
   let withKeyring = solid;
   const keyringGeo = createKeyringGeometry(keyring, halfExtents, baseHeightMm);
@@ -253,7 +408,9 @@ export function buildMxBaseFromOuterSolid(
     withKeyring = united;
   }
 
-  const cutout = createMxSocketCutoutGeometry(tolerances, baseHeightMm);
+  const cutout = isHidden
+    ? createMxHiddenSocketCutoutGeometry(tolerances, baseHeightMm)
+    : createMxSocketCutoutGeometry(tolerances, baseHeightMm);
   const result = csgSubtract(withKeyring, cutout);
   withKeyring.dispose();
   cutout.dispose();
@@ -414,4 +571,76 @@ export function buildMxCapFromOuterSolid(
   }
 
   return normalizeGeometryForCSG(finalCap);
+}
+
+/**
+ * Construye una tapa MX 100% sólida sin vaciado hueco grande (ideal para figuras 3D divididas):
+ * - Apoya la cara plana de corte en Z = 0.
+ * - Talla únicamente el alojamiento directo de la cruceta (+) con chaflán de entrada de 0.4 mm.
+ * - Si `keyring` está activo con `position: 'crown'`, integra la argolla vertical en la coronilla.
+ */
+export function buildMxSolidCapFromOuterSolid(
+  outerCapSolid: THREE.BufferGeometry,
+  tolerances: SwitchTolerances,
+  keyring?: KeyringConfig,
+): THREE.BufferGeometry {
+  const solid = normalizeGeometryForCSG(outerCapSolid);
+  solid.computeBoundingBox();
+
+  if (solid.boundingBox && Math.abs(solid.boundingBox.min.z) > 1e-6) {
+    solid.translate(0, 0, -solid.boundingBox.min.z);
+    solid.computeBoundingBox();
+  }
+
+  const box = solid.boundingBox;
+  const maxDepth = box ? Math.max(1.2, box.max.z - box.min.z - 1.2) : tolerances.stemDepthMm;
+  const crossZMin = -CROSS_BOTTOM_OVERLAP_MM;
+  const crossZMax = Math.min(tolerances.stemDepthMm, maxDepth);
+
+  // Cruceta (+) principal centrada en (0, 0)
+  const armH = createCenteredBoxZ(
+    tolerances.stemCrossLengthMm,
+    tolerances.stemCrossWidthMm,
+    crossZMin,
+    crossZMax,
+  );
+  const armV = createCenteredBoxZ(
+    tolerances.stemCrossWidthMm,
+    tolerances.stemCrossLengthMm,
+    crossZMin,
+    crossZMax,
+  );
+
+  // Chaflán/paso de entrada de 0.4 mm para inserción limpia en el vástago azul MX
+  const chamferExtra = 0.4;
+  const leadH = createCenteredBoxZ(
+    tolerances.stemCrossLengthMm + chamferExtra * 2,
+    tolerances.stemCrossWidthMm + chamferExtra * 2,
+    crossZMin,
+    0.4,
+  );
+  const leadV = createCenteredBoxZ(
+    tolerances.stemCrossWidthMm + chamferExtra * 2,
+    tolerances.stemCrossLengthMm + chamferExtra * 2,
+    crossZMin,
+    0.4,
+  );
+
+  const crossCutout = mergeGeometriesClean([armH, armV, leadH, leadV]);
+  armH.dispose();
+  armV.dispose();
+  leadH.dispose();
+  leadV.dispose();
+
+  const carved = csgSubtract(solid, crossCutout);
+  solid.dispose();
+  crossCutout.dispose();
+
+  carved.computeBoundingBox();
+  if (carved.boundingBox && Math.abs(carved.boundingBox.min.z) > 1e-5) {
+    carved.translate(0, 0, -carved.boundingBox.min.z);
+  }
+
+  const normalized = normalizeGeometryForCSG(carved);
+  return keyring ? attachCrownKeyringIfNeeded(normalized, keyring) : normalized;
 }

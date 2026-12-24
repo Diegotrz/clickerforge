@@ -13,16 +13,20 @@ import {
   getGeometryTriangleCount,
   mergeGeometriesClean,
   normalizeGeometryForCSG,
+  removeFloatingIslands,
   validateGeometry,
 } from '../cad/csgOps';
 import {
   SWITCH_CHAMBER_EXTRA_MM,
+  attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
+  buildMxSolidCapFromOuterSolid,
   createRoundedRectShape,
   extrudeShapeZ,
   getBaseHeightMm,
   getCapBaseHeightMm,
+  getHiddenBaseHeightMm,
 } from '../cad/mxGeometry';
 import { estimatePrintMetrics } from '../cad/stlExporter';
 import { computeColorLayers } from './templates';
@@ -231,8 +235,11 @@ export function computeMeshTransformSummary(
   const rawSectionD = Math.max(bandSpanY * 0.15, 2 * Math.min(cy - loY, hiY - cy));
 
   // Requisitos mínimos físicos del switch MX
+  const isHiddenStyle = config.switchStyle === 'hidden';
   const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
-  const minLowerHeightMm = getBaseHeightMm(tolerances);
+  const minLowerHeightMm = isHiddenStyle
+    ? getHiddenBaseHeightMm(tolerances)
+    : getBaseHeightMm(tolerances);
   const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
 
   let scaleFactor: number;
@@ -470,7 +477,11 @@ export function convertExternalMeshToClicker(
   working.computeBoundingSphere();
 
   const workingBox = working.boundingBox!;
-  const baseHeightMm = getBaseHeightMm(tolerances);
+  const isHiddenStyle = config.switchStyle === 'hidden';
+  const baseHeightMm = isHiddenStyle
+    ? getHiddenBaseHeightMm(tolerances)
+    : getBaseHeightMm(tolerances);
+  const standardBaseHeightMm = getBaseHeightMm(tolerances);
   const capBaseHeightMm = getCapBaseHeightMm(tolerances);
   const minSwitchSpanMm = tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
   const minUpperHeightMm = tolerances.stemDepthMm + 2.5;
@@ -543,10 +554,12 @@ export function convertExternalMeshToClicker(
       outerBaseSolid = lowerHalf;
     }
 
-    baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring);
+    baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring, {
+      switchStyle: config.switchStyle,
+    });
     outerBaseSolid.dispose();
 
-    // Tapa superior
+    // Tapa superior 100% sólida (sin vaciado hueco grande de 16×16 mm) con cruceta (+) directa
     let upperSolid: THREE.BufferGeometry;
     if (!upperValid) {
       warnings.push('La mitad superior quedó vacía tras el corte; se creó una tapa MX de respaldo.');
@@ -572,9 +585,10 @@ export function convertExternalMeshToClicker(
           capD,
           Math.min(5.5, Math.min(capW, capD) * 0.22),
         );
-        const capPad = extrudeShapeZ(capPadShape, capBaseHeightMm, 0);
+        const capPad = extrudeShapeZ(capPadShape, Math.max(2.0, tolerances.stemDepthMm + 1.2), 0);
+        const padH = Math.max(2.0, tolerances.stemDepthMm + 1.2);
         const upperTop = upperHalf.clone();
-        upperTop.translate(0, 0, capBaseHeightMm - 0.15);
+        upperTop.translate(0, 0, padH - 0.15);
         upperSolid = mergeGeometriesClean([capPad, upperTop]);
         capPad.dispose();
         upperTop.dispose();
@@ -589,28 +603,17 @@ export function convertExternalMeshToClicker(
       }
     }
 
-    const maxCavityW = Math.max(6.8, Math.min(summary.sectionWidthMm - 3.2, tolerances.socketSizeMm + 2.4));
-    const maxCavityD = Math.max(6.8, Math.min(summary.sectionDepthMm - 3.2, tolerances.socketSizeMm + 2.4));
-
-    capGeometry = buildMxCapFromOuterSolid(
-      upperSolid,
-      tolerances,
-      config.addReinforcementPedestal
-        ? undefined
-        : {
-            maxCavityWidthMm: maxCavityW,
-            maxCavityDepthMm: maxCavityD,
-          },
-    );
+    capGeometry = buildMxSolidCapFromOuterSolid(upperSolid, tolerances, keyring);
     upperSolid.dispose();
 
     capGeometry.computeBoundingBox();
     const totalCapH = capGeometry.boundingBox ? capGeometry.boundingBox.max.z : capBaseHeightMm;
 
     if (config.addReinforcementPedestal) {
-      const upperFeatureH = Math.max(0, totalCapH - capBaseHeightMm);
+      const padH = Math.max(2.0, tolerances.stemDepthMm + 1.2);
+      const upperFeatureH = Math.max(0, totalCapH - padH);
       bandSpecs = [
-        { label: 'Pedestal Tapa MX', colorHex: config.baseColorHex, heightMm: Math.min(capBaseHeightMm, totalCapH) },
+        { label: 'Pedestal Tapa MX', colorHex: config.baseColorHex, heightMm: Math.min(padH, totalCapH) },
         ...(upperFeatureH > 0.2
           ? [{ label: 'Figura Superior', colorHex: config.capColorHex, heightMm: upperFeatureH }]
           : []),
@@ -631,13 +634,15 @@ export function convertExternalMeshToClicker(
     const radius = Math.min(6.0, Math.min(padW, padD) * 0.2);
 
     const baseShape = createRoundedRectShape(padW, padD, radius);
-    const outerBaseSolid = extrudeShapeZ(baseShape, baseHeightMm, 0, {
+    const outerBaseSolid = extrudeShapeZ(baseShape, standardBaseHeightMm, 0, {
       enabled: true,
       thickness: 0.45,
       size: 0.4,
       segments: 2,
     });
-    baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring);
+    baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring, {
+      switchStyle: 'compact',
+    });
     outerBaseSolid.dispose();
 
     const capShape = createRoundedRectShape(padW * 0.96, padD * 0.96, radius * 0.9);
@@ -652,14 +657,27 @@ export function convertExternalMeshToClicker(
 
     // Seat model cleanly 0.15 mm into the cap roof
     working.translate(0, 0, capBaseHeightMm - 0.15);
-    capGeometry = mergeGeometriesClean([capBody, working]);
+    const mergedCap = mergeGeometriesClean([capBody, working]);
     capBody.dispose();
     working.dispose();
+    capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring);
 
     bandSpecs = [
       { label: 'Base de Tapa', colorHex: config.baseColorHex, heightMm: capBaseHeightMm },
       { label: 'Figura 3D', colorHex: config.capColorHex, heightMm: Math.max(0.2, summary.heightMm - 0.15) },
     ];
+  }
+
+  // Limpieza automática de fragmentos o púas flotantes en ambas piezas finales
+  const cleanedBase = removeFloatingIslands(baseGeometry);
+  if (cleanedBase !== baseGeometry) {
+    baseGeometry.dispose();
+    baseGeometry = cleanedBase;
+  }
+  const cleanedCap = removeFloatingIslands(capGeometry);
+  if (cleanedCap !== capGeometry) {
+    capGeometry.dispose();
+    capGeometry = cleanedCap;
   }
 
   const baseCheck = validateGeometry(baseGeometry);

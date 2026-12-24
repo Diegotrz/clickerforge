@@ -90,6 +90,8 @@ const INITIAL_IMAGE_CONFIG: Image25DConfig = {
 
 const INITIAL_MESH_CONFIG: Mesh3DConfig = {
   fileName: 'figura-demo.stl',
+  switchStyle: 'hidden',
+  clickGapMm: 4.2,
   autoScaleToSwitch: true,
   targetSizeMm: 36,
   convertMode: 'split',
@@ -303,6 +305,7 @@ export function App() {
   }, [
     mode,
     sourceMesh,
+    meshConfig.switchStyle,
     meshConfig.autoScaleToSwitch,
     meshConfig.targetSizeMm,
     meshConfig.convertMode,
@@ -319,7 +322,8 @@ export function App() {
   // ¿El usuario está modificando parámetros 3D pendientes de confirmar en el worker?
   const hasPendingMeshCommit =
     mode === 'mesh3d' &&
-    (meshConfig.autoScaleToSwitch !== committedMeshConfig.autoScaleToSwitch ||
+    (meshConfig.switchStyle !== committedMeshConfig.switchStyle ||
+      meshConfig.autoScaleToSwitch !== committedMeshConfig.autoScaleToSwitch ||
       meshConfig.targetSizeMm !== committedMeshConfig.targetSizeMm ||
       meshConfig.convertMode !== committedMeshConfig.convertMode ||
       meshConfig.cutRatio !== committedMeshConfig.cutRatio ||
@@ -429,9 +433,10 @@ export function App() {
     imageConfig.resolution,
     imageConfig.reliefHeightMm,
     heightGrid,
-    // Mesh 3D COMMITTED geometric deps ONLY (NO colors!)
+    // Mesh 3D COMMITTED geometric deps ONLY (NO colors, NO clickGapMm!)
     meshKey,
     sourceMesh,
+    committedMeshConfig.switchStyle,
     committedMeshConfig.autoScaleToSwitch,
     committedMeshConfig.targetSizeMm,
     committedMeshConfig.convertMode,
@@ -586,6 +591,7 @@ export function App() {
     setMeshConfig(next);
     const prev = meshConfigRef.current;
     const geomChanged =
+      next.switchStyle !== prev.switchStyle ||
       next.autoScaleToSwitch !== prev.autoScaleToSwitch ||
       next.targetSizeMm !== prev.targetSizeMm ||
       next.convertMode !== prev.convertMode ||
@@ -927,6 +933,14 @@ export function App() {
             buildingLabel={mode === 'mesh3d' ? 'Calculando corte 3D…' : 'Construyendo…'}
             baseColorHex={activeBaseColorHex}
             meshLivePreview={meshLivePreview}
+            assemblyConfig={
+              mode === 'mesh3d' && meshConfig.convertMode === 'split'
+                ? {
+                    switchStyle: meshConfig.switchStyle,
+                    clickGapMm: meshConfig.clickGapMm,
+                  }
+                : null
+            }
           />
 
           {/* Banner de errores o advertencias */}

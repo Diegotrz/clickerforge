@@ -13,6 +13,7 @@ import {
 } from '../cad/csgOps';
 import {
   SWITCH_CHAMBER_EXTRA_MM,
+  attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
   createRoundedRectShape,
@@ -1084,13 +1085,14 @@ export function buildTemplateClicker(
   const capBody = buildMxCapFromOuterSolid(outerCapSolid, tolerances);
   outerCapSolid.dispose();
 
-  // Combine cap body + layered reliefs cleanly
-  const capGeometry =
+  // Combine cap body + layered reliefs cleanly (+ optional crown keyring)
+  const mergedCap =
     capExtras.length > 0 ? mergeGeometriesClean([capBody, ...capExtras]) : capBody;
   if (capExtras.length > 0) {
     capBody.dispose();
     for (const g of capExtras) g.dispose();
   }
+  const capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring);
 
   const baseCheck = validateGeometry(baseGeometry);
   const capCheck = validateGeometry(capGeometry);

@@ -17,13 +17,20 @@ import type {
   ClickerBuildResult,
   ColorLayerSpec,
   Mesh3DConfig,
+  MeshSwitchStyle,
   MeshTransformSummary,
   SwitchTolerances,
   ViewportViewMode,
 } from '../types/clicker';
 import { buildMeshOrientationMatrix } from '../generators/meshConverter';
-import { getBaseHeightMm } from '../cad/mxGeometry';
 import {
+  HIDDEN_BASE_FLOOR_MM,
+  HIDDEN_SWITCH_POCKET_DEPTH_MM,
+  getBaseHeightMm,
+  getHiddenBaseHeightMm,
+} from '../cad/mxGeometry';
+import {
+  SWITCH_HOUSING_TOP_OFFSET_MM,
   SWITCH_MAX_TRAVEL_MM,
   SWITCH_STEM_TOP_OFFSET_MM,
   SwitchPreview3D,
@@ -36,6 +43,11 @@ export interface MeshLivePreviewState {
   summary: MeshTransformSummary;
 }
 
+export interface ViewportAssemblyConfig {
+  switchStyle: MeshSwitchStyle;
+  clickGapMm: number;
+}
+
 export interface Viewport3DProps {
   buildResult: ClickerBuildResult | null;
   tolerances: SwitchTolerances;
@@ -45,6 +57,7 @@ export interface Viewport3DProps {
   buildingLabel?: string;
   baseColorHex?: string;
   meshLivePreview?: MeshLivePreviewState | null;
+  assemblyConfig?: ViewportAssemblyConfig | null;
 }
 
 interface DimensionsMm {
@@ -303,6 +316,7 @@ interface SceneContentProps {
   viewMode: ViewportViewMode;
   baseColorHex: string;
   meshLivePreview?: MeshLivePreviewState | null;
+  assemblyConfig?: ViewportAssemblyConfig | null;
   explodedRatio: number;
   sectionOffsetMm: number;
   pressTriggerCount: number;
@@ -356,16 +370,22 @@ function MeshLivePreviewLayer({
     });
   }, [config.capColorHex, clippingPlanes]);
 
+  const isHiddenPreview =
+    config.convertMode === 'split' && config.switchStyle === 'hidden';
+  const guideHeightMm = isHiddenPreview
+    ? getHiddenBaseHeightMm(tolerances) - HIDDEN_BASE_FLOOR_MM
+    : getBaseHeightMm(tolerances);
+
   const wireframeEdgesGeo = useMemo(() => {
     const box = new THREE.BoxGeometry(
       tolerances.socketSizeMm,
       tolerances.socketSizeMm,
-      getBaseHeightMm(tolerances),
+      guideHeightMm,
     );
     const edges = new THREE.EdgesGeometry(box);
     box.dispose();
     return edges;
-  }, [tolerances]);
+  }, [tolerances.socketSizeMm, guideHeightMm]);
 
   useEffect(() => {
     return () => {
@@ -381,7 +401,8 @@ function MeshLivePreviewLayer({
 
   const baseHeightMm = getBaseHeightMm(tolerances);
   const planeSpan = Math.max(summary.widthMm, summary.depthMm, 36) + 14;
-  const switchZ = config.convertMode === 'split' ? summary.cutZMm : baseHeightMm;
+  const cutPlaneZ = config.convertMode === 'split' ? summary.cutZMm : baseHeightMm;
+  const switchZ = isHiddenPreview ? cutPlaneZ - HIDDEN_SWITCH_POCKET_DEPTH_MM : cutPlaneZ;
 
   return (
     <group name="mesh-live-preview">
@@ -392,7 +413,7 @@ function MeshLivePreviewLayer({
 
       {/* Glowing translucent horizontal cutting plane in split mode */}
       {config.convertMode === 'split' && (
-        <group position={[0, 0, summary.cutZMm]}>
+        <group position={[0, 0, cutPlaneZ]}>
           <mesh>
             <planeGeometry args={[planeSpan, planeSpan]} />
             <meshBasicMaterial
@@ -425,7 +446,7 @@ function MeshLivePreviewLayer({
       />
       <lineSegments
         geometry={wireframeEdgesGeo}
-        position={[0, 0, switchZ - baseHeightMm / 2]}
+        position={[0, 0, cutPlaneZ - guideHeightMm / 2]}
       >
         <lineBasicMaterial color="#fbbf24" transparent opacity={0.75} depthTest={false} />
       </lineSegments>
@@ -439,6 +460,7 @@ function SceneContent({
   viewMode,
   baseColorHex,
   meshLivePreview,
+  assemblyConfig,
   explodedRatio,
   sectionOffsetMm,
   pressTriggerCount,
@@ -680,11 +702,29 @@ function SceneContent({
   );
   const capMetrics = useMemo(() => getGeometryMetrics(coloredCapGeometry), [coloredCapGeometry]);
 
-  const baseHeightMm =
-    baseMetrics?.dims.z ?? 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm;
+  const isHiddenAssembly = assemblyConfig?.switchStyle === 'hidden';
+  const isCompactSplitAssembly = assemblyConfig?.switchStyle === 'compact';
 
-  // Seat the cap skirt right where the switch '+' cross tip inserts cleanly into the stem cavity
-  const capSeatZ = baseHeightMm + (SWITCH_STEM_TOP_OFFSET_MM - Math.min(tolerances.stemDepthMm, 4.0));
+  const baseHeightMm =
+    baseMetrics?.dims.z ??
+    (isHiddenAssembly
+      ? getHiddenBaseHeightMm(tolerances)
+      : 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm);
+
+  // Switch mounting height & cap resting height:
+  // - hidden: switch sunk 6.6 mm inside the base pocket; cap rests at `baseHeight + clickGapMm`
+  //           so pressing 4.0 mm closes nearly flush against the body!
+  // - compact: switch rests on top of base; solid cap sits cleanly above switch housing.
+  // - default (templates/2.5D/cap-only): skirt sits around stem tip.
+  const switchBaseZ = isHiddenAssembly
+    ? baseHeightMm - SWITCH_HOUSING_TOP_OFFSET_MM
+    : baseHeightMm;
+
+  const capSeatZ = isHiddenAssembly
+    ? baseHeightMm + (assemblyConfig?.clickGapMm ?? 4.2)
+    : isCompactSplitAssembly
+    ? baseHeightMm + SWITCH_HOUSING_TOP_OFFSET_MM + Math.max(0.2, (assemblyConfig?.clickGapMm ?? 4.2) - 2.5)
+    : baseHeightMm + (SWITCH_STEM_TOP_OFFSET_MM - Math.min(tolerances.stemDepthMm, 4.0));
 
   // Exploded separations
   const switchLiftMm = viewMode === 'exploded' ? explodedRatio * 22 : 0;
@@ -710,7 +750,7 @@ function SceneContent({
         ]
       : [0, 0, capSeatZ + capLiftMm - pressOffsetMm];
 
-  const switchPosZ = baseHeightMm + switchLiftMm;
+  const switchPosZ = switchBaseZ + switchLiftMm;
   const effectivePressMm = viewMode === 'plate' ? 0 : pressOffsetMm;
 
   const handleCapPointerDown = (e: ThreeEvent<PointerEvent>) => {
@@ -924,6 +964,7 @@ export function Viewport3D({
   buildingLabel,
   baseColorHex = '#334155',
   meshLivePreview = null,
+  assemblyConfig = null,
 }: Viewport3DProps) {
   const [explodedPercent, setExplodedPercent] = useState(65);
   const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
@@ -982,6 +1023,7 @@ export function Viewport3D({
           viewMode={viewMode}
           baseColorHex={baseColorHex}
           meshLivePreview={meshLivePreview}
+          assemblyConfig={assemblyConfig}
           explodedRatio={explodedPercent / 100}
           sectionOffsetMm={sectionOffsetMm}
           pressTriggerCount={pressTriggerCount}

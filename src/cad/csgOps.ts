@@ -546,3 +546,172 @@ export function mergeGeometriesClean(geometries: THREE.BufferGeometry[]): THREE.
   merged.dispose();
   return clean;
 }
+
+/**
+ * Agrupa triángulos por conectividad de vértices cuantizados a 0.01 mm y conserva
+ * únicamente la isla/sólido principal (mayor área superficial), eliminando fragmentos
+ * o púas flotantes generadas por cortes CSG en mallas complejas.
+ */
+export function removeFloatingIslands(geometry: THREE.BufferGeometry): THREE.BufferGeometry {
+  const norm = normalizeGeometryForCSG(geometry);
+  const posAttr = norm.getAttribute('position');
+  const triCount = getGeometryTriangleCount(norm);
+
+  if (!posAttr || triCount <= 1) {
+    return norm;
+  }
+
+  const pos = posAttr.array as Float32Array;
+  const normArr = norm.getAttribute('normal').array as Float32Array;
+  const uvArr = norm.getAttribute('uv').array as Float32Array;
+
+  // Union-Find sobre triángulos
+  const parent = new Int32Array(triCount);
+  const rank = new Uint8Array(triCount);
+  const triArea = new Float64Array(triCount);
+  for (let i = 0; i < triCount; i++) {
+    parent[i] = i;
+  }
+
+  const find = (x: number): number => {
+    let root = x;
+    while (parent[root] !== root) {
+      root = parent[root];
+    }
+    let cur = x;
+    while (cur !== root) {
+      const next = parent[cur];
+      parent[cur] = root;
+      cur = next;
+    }
+    return root;
+  };
+
+  const union = (a: number, b: number) => {
+    let ra = find(a);
+    let rb = find(b);
+    if (ra === rb) return;
+    if (rank[ra] < rank[rb]) {
+      parent[ra] = rb;
+    } else if (rank[ra] > rank[rb]) {
+      parent[rb] = ra;
+    } else {
+      parent[rb] = ra;
+      rank[ra]++;
+    }
+  };
+
+  // Clave numérica rápida de 51 bits para coordenadas cuantizadas en [-655 mm, +655 mm]
+  const QUANT_SCALE = 100; // 0.01 mm
+  const QUANT_BIAS = 65536;
+  const QUANT_STRIDE = 131072; // 2^17
+  const numericOwner = new Map<number, number>();
+  const stringOwner = new Map<string, number>();
+
+  for (let t = 0; t < triCount; t++) {
+    const pBase = t * 9;
+    const x0 = pos[pBase], y0 = pos[pBase + 1], z0 = pos[pBase + 2];
+    const x1 = pos[pBase + 3], y1 = pos[pBase + 4], z1 = pos[pBase + 5];
+    const x2 = pos[pBase + 6], y2 = pos[pBase + 7], z2 = pos[pBase + 8];
+
+    // Área doble del triángulo (proporcional al área real)
+    const e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+    const e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+    const cx = e1y * e2z - e1z * e2y;
+    const cy = e1z * e2x - e1x * e2z;
+    const cz = e1x * e2y - e1y * e2x;
+    triArea[t] = Math.sqrt(cx * cx + cy * cy + cz * cz);
+
+    for (let v = 0; v < 3; v++) {
+      const vb = pBase + v * 3;
+      const qx = Math.round(pos[vb] * QUANT_SCALE) + QUANT_BIAS;
+      const qy = Math.round(pos[vb + 1] * QUANT_SCALE) + QUANT_BIAS;
+      const qz = Math.round(pos[vb + 2] * QUANT_SCALE) + QUANT_BIAS;
+
+      if (
+        qx >= 0 && qx < QUANT_STRIDE &&
+        qy >= 0 && qy < QUANT_STRIDE &&
+        qz >= 0 && qz < QUANT_STRIDE
+      ) {
+        const key = (qx * QUANT_STRIDE + qy) * QUANT_STRIDE + qz;
+        const owner = numericOwner.get(key);
+        if (owner === undefined) {
+          numericOwner.set(key, t);
+        } else {
+          union(owner, t);
+        }
+      } else {
+        const skey = `${qx},${qy},${qz}`;
+        const owner = stringOwner.get(skey);
+        if (owner === undefined) {
+          stringOwner.set(skey, t);
+        } else {
+          union(owner, t);
+        }
+      }
+    }
+  }
+
+  // Acumular área superficial por componente conectado
+  const componentArea = new Map<number, number>();
+  let bestRoot = 0;
+  let bestArea = -1;
+
+  for (let t = 0; t < triCount; t++) {
+    const r = find(t);
+    const nextArea = (componentArea.get(r) ?? 0) + triArea[t];
+    componentArea.set(r, nextArea);
+    if (nextArea > bestArea) {
+      bestArea = nextArea;
+      bestRoot = r;
+    }
+  }
+
+  // Si solo hay un sólido conectado, devolver tal cual
+  if (componentArea.size <= 1) {
+    return norm;
+  }
+
+  // Contar triángulos ganadores y pre-asignar Float32Array exactos
+  let keepCount = 0;
+  for (let t = 0; t < triCount; t++) {
+    if (find(t) === bestRoot) keepCount++;
+  }
+
+  if (keepCount === 0) {
+    return norm;
+  }
+
+  const outPos = new Float32Array(keepCount * 9);
+  const outNorm = new Float32Array(keepCount * 9);
+  const outUv = new Float32Array(keepCount * 6);
+  let w = 0;
+
+  for (let t = 0; t < triCount; t++) {
+    if (find(t) !== bestRoot) continue;
+    const sp = t * 9;
+    const dp = w * 9;
+    for (let k = 0; k < 9; k++) {
+      outPos[dp + k] = pos[sp + k];
+      outNorm[dp + k] = normArr[sp + k];
+    }
+    const su = t * 6;
+    const du = w * 6;
+    for (let k = 0; k < 6; k++) {
+      outUv[du + k] = uvArr[su + k];
+    }
+    w++;
+  }
+
+  norm.dispose();
+
+  const cleaned = new THREE.BufferGeometry();
+  cleaned.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+  cleaned.setAttribute('normal', new THREE.BufferAttribute(outNorm, 3));
+  cleaned.setAttribute('uv', new THREE.BufferAttribute(outUv, 2));
+  cleaned.clearGroups();
+  cleaned.userData.__csgNormalized = true;
+  cleaned.computeBoundingBox();
+  cleaned.computeBoundingSphere();
+  return cleaned;
+}

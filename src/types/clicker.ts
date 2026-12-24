@@ -56,7 +56,7 @@ export const DEFAULT_TOLERANCE_PRESET: TolerancePreset = {
   isBuiltin: true,
 };
 
-export type KeyringPosition = 'top' | 'left' | 'right' | 'corner';
+export type KeyringPosition = 'top' | 'left' | 'right' | 'corner' | 'crown';
 
 export interface KeyringConfig {
   enabled: boolean;
@@ -129,9 +129,12 @@ export interface Image25DConfig {
 }
 
 export type MeshConvertMode = 'split' | 'cap-only';
+export type MeshSwitchStyle = 'hidden' | 'compact';
 
 export interface Mesh3DConfig {
   fileName: string | null;
+  switchStyle: MeshSwitchStyle;
+  clickGapMm: number;
   autoScaleToSwitch: boolean;
   targetSizeMm: number;
   convertMode: MeshConvertMode;

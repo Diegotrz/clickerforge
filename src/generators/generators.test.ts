@@ -8,7 +8,7 @@ import {
   type TemplateConfig,
 } from '../types/clicker';
 import { mergeGeometriesClean, validateGeometry } from '../cad/csgOps';
-import { SWITCH_CHAMBER_EXTRA_MM, getBaseHeightMm } from '../cad/mxGeometry';
+import { SWITCH_CHAMBER_EXTRA_MM, getBaseHeightMm, getHiddenBaseHeightMm } from '../cad/mxGeometry';
 import {
   TEMPLATE_CATALOG,
   buildTemplateClicker,
@@ -190,6 +190,8 @@ describe('image25d generator', () => {
 describe('meshConverter generator', () => {
   const baseMeshConfig: Mesh3DConfig = {
     fileName: 'demo.glb',
+    switchStyle: 'hidden',
+    clickGapMm: 4.2,
     autoScaleToSwitch: true,
     targetSizeMm: 34,
     convertMode: 'split',
@@ -205,16 +207,66 @@ describe('meshConverter generator', () => {
     capColorHex: '#38bdf8',
   };
 
-  it('converts sample external mesh in split mode without pedestal blocks', () => {
+  it('converts sample external mesh in split hidden mode with sunken pocket and solid cap', () => {
     const source = createSampleExternalMesh();
+    const summary = computeMeshTransformSummary(source, baseMeshConfig, DEFAULT_TOLERANCES);
+    expect(summary.lowerHeightMm).toBeGreaterThanOrEqual(getHiddenBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
+
     const res = convertExternalMeshToClicker(source, baseMeshConfig, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
     source.dispose();
     assertValidClickerResult(res);
     // Sin pedestal de refuerzo y con auto-escala activa, no debe haber advertencia de zócalo ni franja extra
     expect(res.colorLayers).toHaveLength(1);
     expect(res.warnings.join(' ')).not.toContain('zócalo');
+    res.baseGeometry.computeBoundingBox();
+    expect(res.baseGeometry.boundingBox!.max.z).toBeGreaterThanOrEqual(getHiddenBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
     res.baseGeometry.dispose();
     res.capGeometry.dispose();
+  });
+
+  it('converts sample external mesh in split compact mode with solid cap', () => {
+    const source = createSampleExternalMesh();
+    const cfg: Mesh3DConfig = {
+      ...baseMeshConfig,
+      switchStyle: 'compact',
+    };
+    const summary = computeMeshTransformSummary(source, cfg, DEFAULT_TOLERANCES);
+    expect(summary.lowerHeightMm).toBeGreaterThanOrEqual(getBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
+
+    const res = convertExternalMeshToClicker(source, cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    source.dispose();
+    assertValidClickerResult(res);
+    expect(res.colorLayers).toHaveLength(1);
+    res.baseGeometry.dispose();
+    res.capGeometry.dispose();
+  });
+
+  it('places crown keyring vertically on cap top instead of base', () => {
+    const source = createSampleExternalMesh();
+    const crownKeyring = { ...DEFAULT_KEYRING, enabled: true, position: 'crown' as const };
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+
+    const withCrown = convertExternalMeshToClicker(source, baseMeshConfig, DEFAULT_TOLERANCES, crownKeyring);
+    const withoutRing = convertExternalMeshToClicker(source, baseMeshConfig, DEFAULT_TOLERANCES, noKeyring);
+    source.dispose();
+
+    assertValidClickerResult(withCrown);
+    withCrown.baseGeometry.computeBoundingBox();
+    withoutRing.baseGeometry.computeBoundingBox();
+    withCrown.capGeometry.computeBoundingBox();
+    withoutRing.capGeometry.computeBoundingBox();
+
+    // La base no debe crecer lateralmente con argolla 'crown'
+    expect(withCrown.baseGeometry.boundingBox!.max.y).toBeCloseTo(withoutRing.baseGeometry.boundingBox!.max.y, 1);
+    // La tapa sí debe crecer hacia +Z por la argolla en la coronilla
+    expect(withCrown.capGeometry.boundingBox!.max.z).toBeGreaterThan(
+      withoutRing.capGeometry.boundingBox!.max.z + 4.0
+    );
+
+    withCrown.baseGeometry.dispose();
+    withCrown.capGeometry.dispose();
+    withoutRing.baseGeometry.dispose();
+    withoutRing.capGeometry.dispose();
   });
 
   it('converts sample external mesh in cap-only mode', () => {
@@ -265,10 +317,10 @@ describe('meshConverter generator', () => {
     expect(Math.abs(summary.centroidXYMm[0])).toBeLessThan(2.5);
     expect(Math.abs(summary.centroidXYMm[1])).toBeLessThan(1.5);
 
-    // Auto-escala cubre ancho/fondo del switch MX y alturas mínimas de base y tapa
+    // Auto-escala cubre ancho/fondo del switch MX y alturas mínimas de base oculta y tapa
     expect(summary.sectionWidthMm).toBeGreaterThanOrEqual(minSwitchSpan - 0.15);
     expect(summary.sectionDepthMm).toBeGreaterThanOrEqual(minSwitchSpan - 0.15);
-    expect(summary.lowerHeightMm).toBeGreaterThanOrEqual(getBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
+    expect(summary.lowerHeightMm).toBeGreaterThanOrEqual(getHiddenBaseHeightMm(DEFAULT_TOLERANCES) - 0.15);
     expect(summary.upperHeightMm).toBeGreaterThanOrEqual(DEFAULT_TOLERANCES.stemDepthMm + 2.5 - 0.15);
     expect(summary.meetsSwitchRequirements).toBe(true);
 

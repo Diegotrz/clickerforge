@@ -13,20 +13,27 @@ import {
   csgUnion,
   mergeGeometriesClean,
   normalizeGeometryForCSG,
+  removeFloatingIslands,
   validateGeometry,
 } from './csgOps';
 import {
   BASE_FLOOR_THICKNESS_MM,
   CAP_ROOF_THICKNESS_MM,
+  HIDDEN_BASE_FLOOR_MM,
+  HIDDEN_SWITCH_POCKET_DEPTH_MM,
+  attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
+  buildMxSolidCapFromOuterSolid,
   createKeyringGeometry,
+  createMxHiddenSocketCutoutGeometry,
   createMxSocketCutoutGeometry,
   createMxStemPostGeometry,
   createRoundedRectShape,
   extrudeShapeZ,
   getBaseHeightMm,
   getCapBaseHeightMm,
+  getHiddenBaseHeightMm,
 } from './mxGeometry';
 import {
   estimatePrintMetrics,
@@ -111,14 +118,77 @@ describe('csgOps', () => {
     inter.dispose();
     merged.dispose();
   });
+
+  it('removeFloatingIslands conserva únicamente el sólido principal y descarta fragmentos sueltos', () => {
+    const main = new THREE.BoxGeometry(20, 20, 20);
+    const speck1 = new THREE.BoxGeometry(2, 2, 2);
+    speck1.translate(30, 0, 0);
+    const speck2 = new THREE.BoxGeometry(1.5, 1.5, 1.5);
+    speck2.translate(-28, 12, 5);
+
+    const combined = mergeGeometriesClean([main, speck1, speck2]);
+    expect(validateGeometry(combined).triangleCount).toBe(36);
+
+    const cleaned = removeFloatingIslands(combined);
+    expect(validateGeometry(cleaned).valid).toBe(true);
+    expect(validateGeometry(cleaned).triangleCount).toBe(12);
+    expect(computeMeshVolumeMm3(cleaned)).toBeCloseTo(8000, 0);
+
+    main.dispose();
+    speck1.dispose();
+    speck2.dispose();
+    combined.dispose();
+    cleaned.dispose();
+  });
 });
 
 describe('mxGeometry', () => {
-  it('calcula alturas nominales MX exactas por defecto', () => {
+  it('calcula alturas nominales MX exactas por defecto (estándar y oculto)', () => {
     expect(BASE_FLOOR_THICKNESS_MM).toBe(1.6);
     expect(CAP_ROOF_THICKNESS_MM).toBe(2.2);
+    expect(HIDDEN_SWITCH_POCKET_DEPTH_MM).toBe(6.6);
+    expect(HIDDEN_BASE_FLOOR_MM).toBe(1.4);
     expect(getBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(12.6, 4);
     expect(getCapBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(8.0, 4);
+    expect(getHiddenBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(19.0, 4);
+  });
+
+  it('createMxHiddenSocketCutoutGeometry deja piso de 1.4 mm y pozo superior de 6.6 mm', () => {
+    const cutout = createMxHiddenSocketCutoutGeometry(DEFAULT_TOLERANCES);
+    const bounds = getBounds(cutout);
+    expect(bounds.min.z).toBeCloseTo(HIDDEN_BASE_FLOOR_MM, 3);
+    expect(bounds.max.z).toBeCloseTo(getHiddenBaseHeightMm(DEFAULT_TOLERANCES) + 2.0, 2);
+    expect(bounds.size.x).toBeCloseTo(DEFAULT_TOLERANCES.socketSizeMm + 0.8, 2);
+    expect(validateGeometry(cutout).valid).toBe(true);
+    cutout.dispose();
+  });
+
+  it('buildMxSolidCapFromOuterSolid mantiene tapa maciza con cruceta (+) directa y argolla crown', () => {
+    const outerShape = createRoundedRectShape(24, 24, 4);
+    const outerSolid = extrudeShapeZ(outerShape, 10, 0);
+
+    const solidCap = buildMxSolidCapFromOuterSolid(outerSolid, DEFAULT_TOLERANCES);
+    const solidBounds = getBounds(solidCap);
+    const solidVol = computeMeshVolumeMm3(solidCap);
+
+    // Una tapa maciza de 24×24×10 (~5760 mm³) menos solo la cruceta (+) (~45 mm³) supera ampliamente 5000 mm³
+    expect(validateGeometry(solidCap).valid).toBe(true);
+    expect(solidBounds.min.z).toBeCloseTo(0, 3);
+    expect(solidBounds.max.z).toBeCloseTo(10, 2);
+    expect(solidVol).toBeGreaterThan(5000);
+
+    // Argolla en coronilla: createKeyringGeometry devuelve null para la base
+    const crownCfg = { ...DEFAULT_KEYRING, enabled: true, position: 'crown' as const };
+    expect(createKeyringGeometry(crownCfg, { x: 12, y: 12 }, 19)).toBeNull();
+
+    const withCrown = attachCrownKeyringIfNeeded(solidCap.clone(), crownCfg);
+    const crownBounds = getBounds(withCrown);
+    expect(validateGeometry(withCrown).valid).toBe(true);
+    expect(crownBounds.max.z).toBeGreaterThan(solidBounds.max.z + 4.0);
+
+    outerSolid.dispose();
+    solidCap.dispose();
+    withCrown.dispose();
   });
 
   it('genera base MX válida apoyada en Z=0 con socket recortado y argolla', () => {

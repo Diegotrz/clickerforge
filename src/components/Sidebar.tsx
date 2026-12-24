@@ -158,6 +158,7 @@ const KEYRING_POSITIONS: Array<{ id: KeyringPosition; label: string }> = [
   { id: 'left', label: 'Izq.' },
   { id: 'right', label: 'Der.' },
   { id: 'corner', label: 'Esquina' },
+  { id: 'crown', label: 'Cabeza ↑Z' },
 ];
 
 export function Sidebar({
@@ -794,34 +795,94 @@ export function Sidebar({
               </div>
 
               {meshConfig.convertMode === 'split' && (
-                <div>
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <span className="text-slate-300">Plano de corte</span>
-                    <span className="font-mono text-amber-300 tabular-nums">
-                      {Math.round(meshConfig.cutRatio * 100)}%
-                      {meshSummary ? ` · Z ${meshSummary.cutZMm.toFixed(1)} mm` : ''}
+                <>
+                  {/* Selector de estilo de encaje del switch MX */}
+                  <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">
+                    <span className="block text-[11px] font-medium text-slate-200">
+                      Estilo de encaje del switch MX
                     </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onMeshConfigCommitImmediate({ ...meshConfig, switchStyle: 'hidden' })
+                        }
+                        className={`rounded-lg px-2 py-1.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                          meshConfig.switchStyle === 'hidden'
+                            ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/50'
+                            : 'bg-slate-900 text-slate-400 ring-1 ring-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        Oculto (al ras)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onMeshConfigCommitImmediate({ ...meshConfig, switchStyle: 'compact' })
+                        }
+                        className={`rounded-lg px-2 py-1.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                          meshConfig.switchStyle === 'compact'
+                            ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/50'
+                            : 'bg-slate-900 text-slate-400 ring-1 ring-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        Compacto (visible)
+                      </button>
+                    </div>
+
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between text-[10px]">
+                        <span className="text-slate-400">Separación de clic (gap en reposo)</span>
+                        <span className="font-mono text-sky-300 tabular-nums">
+                          {meshConfig.clickGapMm.toFixed(1)} mm
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        className="cf-slider"
+                        min={2.5}
+                        max={5.0}
+                        step={0.1}
+                        value={meshConfig.clickGapMm}
+                        onChange={(e) =>
+                          onMeshConfigChange({
+                            ...meshConfig,
+                            clickGapMm: parseFloat(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    className="cf-slider cf-slider-amber"
-                    min={0.2}
-                    max={0.8}
-                    step={0.01}
-                    value={meshConfig.cutRatio}
-                    onPointerDown={onMeshSliderStart}
-                    onTouchStart={onMeshSliderStart}
-                    onPointerUp={onMeshSliderCommit}
-                    onTouchEnd={onMeshSliderCommit}
-                    onKeyUp={onMeshSliderCommit}
-                    onChange={(e) =>
-                      onMeshConfigChange({
-                        ...meshConfig,
-                        cutRatio: parseFloat(e.target.value),
-                      })
-                    }
-                  />
-                </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-xs">
+                      <span className="text-slate-300">Plano de corte</span>
+                      <span className="font-mono text-amber-300 tabular-nums">
+                        {Math.round(meshConfig.cutRatio * 100)}%
+                        {meshSummary ? ` · Z ${meshSummary.cutZMm.toFixed(1)} mm` : ''}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      className="cf-slider cf-slider-amber"
+                      min={0.2}
+                      max={0.8}
+                      step={0.01}
+                      value={meshConfig.cutRatio}
+                      onPointerDown={onMeshSliderStart}
+                      onTouchStart={onMeshSliderStart}
+                      onPointerUp={onMeshSliderCommit}
+                      onTouchEnd={onMeshSliderCommit}
+                      onKeyUp={onMeshSliderCommit}
+                      onChange={(e) =>
+                        onMeshConfigChange({
+                          ...meshConfig,
+                          cutRatio: parseFloat(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </>
               )}
 
               {/* Auto-escala al Switch MX + escala manual 25-85 mm */}
@@ -1163,13 +1224,13 @@ export function Sidebar({
 
           {keyring.enabled && (
             <div className="space-y-2.5 pt-1">
-              <div className="grid grid-cols-4 gap-1">
+              <div className="grid grid-cols-5 gap-1">
                 {KEYRING_POSITIONS.map((pos) => (
                   <button
                     key={pos.id}
                     type="button"
                     onClick={() => onKeyringChange({ ...keyring, position: pos.id })}
-                    className={`rounded-md py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
+                    className={`rounded-md py-1 text-[9.5px] font-semibold transition-colors cursor-pointer ${
                       keyring.position === pos.id
                         ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-400/45'
                         : 'bg-slate-950/70 text-slate-400 ring-1 ring-slate-800 hover:text-slate-200'
@@ -1179,6 +1240,12 @@ export function Sidebar({
                   </button>
                 ))}
               </div>
+
+              {keyring.position === 'crown' && (
+                <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1.5 text-[10px] leading-snug text-amber-200">
+                  Colgada de la cabeza: sugiere aplicar una gota de pegamento (cianoacrilato) en la cruceta (+) para evitar que se suelte el cuerpo.
+                </p>
+              )}
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
