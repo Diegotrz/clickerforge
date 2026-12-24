@@ -95,13 +95,13 @@ describe('templates generator', () => {
       layerIndex: 1,
       zStartMm: 8,
       zEndMm: 8.8,
-      pauseLayerNumber: 40,
+      pauseLayerNumber: 41, // la pausa va al empezar la primera capa del color nuevo
     });
     expect(layers[2]).toMatchObject({
       layerIndex: 2,
       zStartMm: 8.8,
       zEndMm: 9.4,
-      pauseLayerNumber: 44,
+      pauseLayerNumber: 45,
     });
   });
 
@@ -191,7 +191,7 @@ describe('meshConverter generator', () => {
   const baseMeshConfig: Mesh3DConfig = {
     fileName: 'demo.glb',
     switchStyle: 'hidden',
-    clickGapMm: 4.2,
+    clickGapMm: 4.4,
     autoScaleToSwitch: true,
     targetSizeMm: 34,
     convertMode: 'split',

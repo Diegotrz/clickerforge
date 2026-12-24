@@ -1,81 +1,70 @@
-import { useEffect, useMemo } from 'react';
+import { type Ref, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import type { SwitchTolerances } from '../types/clicker';
 
-/** Offset (mm) from the top of the mounting plate to the top of the MX upper housing. */
-export const SWITCH_HOUSING_TOP_OFFSET_MM = 6.6;
-/** Offset (mm) from the top of the mounting plate to the tip of the MX '+' stem at rest. */
-export const SWITCH_STEM_TOP_OFFSET_MM = 10.6;
-/** Maximum real travel of a Cherry MX Blue switch (mm). */
-export const SWITCH_MAX_TRAVEL_MM = 4.0;
+import {
+  MX_BELOW_PLATE_MM,
+  MX_BODY_BELOW_PLATE_MM as LOWER_BODY_DEPTH_MM,
+  MX_FLANGE_HEIGHT_MM as UPPER_FLANGE_HEIGHT_MM,
+  MX_FLANGE_SIZE_MM as UPPER_FLANGE_SIZE_MM,
+  MX_HOUSING_SHOULDER_MM,
+  MX_HOUSING_TOP_MM,
+  MX_HOUSING_TOP_SIZE_MM,
+  MX_STEM_PROTRUSION_MM,
+  MX_TRAVEL_MM,
+} from '../cad/mxSwitch';
+
+/** Lets the click animation move the stem every frame without re-rendering the component. */
+export interface SwitchPreviewHandle {
+  setPress: (offsetMm: number) => void;
+}
 
 export interface SwitchPreview3DProps {
+  ref?: Ref<SwitchPreviewHandle>;
   tolerances: SwitchTolerances;
-  pressOffsetMm?: number;
   positionZ?: number;
   clippingPlanes?: THREE.Plane[];
   opacity?: number;
 }
 
+const NO_CLIPPING: THREE.Plane[] = [];
+const STEM_TIP_MM = MX_HOUSING_TOP_MM + MX_STEM_PROTRUSION_MM;
+const SPRING_LENGTH_MM = 4.6;
 const LOWER_BODY_SIZE_MM = 13.8;
-const LOWER_BODY_DEPTH_MM = 5.0;
-const UPPER_FLANGE_SIZE_MM = 15.6;
-const UPPER_FLANGE_HEIGHT_MM = 1.0;
-const PIN_LENGTH_MM = 3.3;
+const PIN_LENGTH_MM = MX_BELOW_PLATE_MM - LOWER_BODY_DEPTH_MM;
 
 export function SwitchPreview3D({
+  ref,
   tolerances,
-  pressOffsetMm = 0,
   positionZ = 0,
-  clippingPlanes = [],
+  clippingPlanes = NO_CLIPPING,
   opacity = 1,
 }: SwitchPreview3DProps) {
-  const clampedPress = Math.max(0, Math.min(SWITCH_MAX_TRAVEL_MM, pressOffsetMm));
+  const stemRef = useRef<THREE.Group>(null);
+  const springRef = useRef<THREE.Mesh>(null);
+  useImperativeHandle(ref, () => ({
+    setPress(offsetMm) {
+      const press = Math.max(0, Math.min(MX_TRAVEL_MM, offsetMm));
+      stemRef.current?.position.setZ(-press);
+      springRef.current?.scale.setZ(Math.max(0.32, (SPRING_LENGTH_MM - press * 0.65) / SPRING_LENGTH_MM));
+    },
+  }), []);
   const hasClipping = clippingPlanes.length > 0;
   const side = hasClipping ? THREE.DoubleSide : THREE.FrontSide;
   const isTransparent = opacity < 0.999;
 
+  // Real MX housing: a single pyramid from the flange (14.0 x 13.8) to its top face (11.0 x 10.6)
   const upperHousingGeo = useMemo(() => {
-    // Narrow rectangular tapered upper housing from Z = 2.6 mm (11.0 x 10.6 mm) to Z = 6.6 mm (9.4 x 7.6 mm)
-    // so it travels cleanly inside the 12.6 x 12.6 x 4.6 mm hidden cap pocket without collision.
-    const geo = new THREE.CylinderGeometry(1, 1, 4.0, 4, 1);
-    geo.rotateY(Math.PI / 4);
-    geo.rotateX(Math.PI / 2);
+    const height = MX_HOUSING_TOP_MM - UPPER_FLANGE_HEIGHT_MM;
+    const geo = new THREE.BoxGeometry(1, 1, height);
     const pos = geo.getAttribute('position');
-    const sqrt2 = Math.SQRT2;
     for (let i = 0; i < pos.count; i++) {
-      const z = pos.getZ(i);
-      const isTop = z > 0;
-      const halfW = (isTop ? 9.4 : 11.0) / 2;
-      const halfD = (isTop ? 7.6 : 10.6) / 2;
-      pos.setX(i, pos.getX(i) * halfW * sqrt2);
-      pos.setY(i, pos.getY(i) * halfD * sqrt2);
+      const size = pos.getZ(i) > 0 ? MX_HOUSING_TOP_SIZE_MM : MX_HOUSING_SHOULDER_MM;
+      pos.setX(i, pos.getX(i) * size.x);
+      pos.setY(i, pos.getY(i) * size.y);
     }
-    pos.needsUpdate = true;
     geo.computeVertexNormals();
-    // Shift so tapered upper section spans Z = 2.6 mm to Z = 6.6 mm
-    geo.translate(0, 0, 2.6 + 2.0);
-    return geo;
-  }, []);
-
-  const upperShoulderGeo = useMemo(() => {
-    // Wider lower skirt between the flange (Z = 1.0) and Z = 2.6 (stays inside the base pocket)
-    const geo = new THREE.CylinderGeometry(1, 1, 1.6, 4, 1);
-    geo.rotateY(Math.PI / 4);
-    geo.rotateX(Math.PI / 2);
-    const pos = geo.getAttribute('position');
-    const sqrt2 = Math.SQRT2;
-    for (let i = 0; i < pos.count; i++) {
-      const z = pos.getZ(i);
-      const isTop = z > 0;
-      const halfW = (isTop ? 11.2 : 14.0) / 2;
-      const halfD = (isTop ? 10.8 : 13.8) / 2;
-      pos.setX(i, pos.getX(i) * halfW * sqrt2);
-      pos.setY(i, pos.getY(i) * halfD * sqrt2);
-    }
-    pos.needsUpdate = true;
-    geo.computeVertexNormals();
-    geo.translate(0, 0, UPPER_FLANGE_HEIGHT_MM + 0.8);
+    geo.translate(0, 0, UPPER_FLANGE_HEIGHT_MM + height / 2);
     return geo;
   }, []);
 
@@ -84,7 +73,7 @@ export function SwitchPreview3D({
     const turns = 6;
     const steps = 72;
     const radius = 1.75;
-    const height = 4.6;
+    const height = SPRING_LENGTH_MM;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const angle = t * turns * Math.PI * 2;
@@ -97,10 +86,9 @@ export function SwitchPreview3D({
   useEffect(() => {
     return () => {
       upperHousingGeo.dispose();
-      upperShoulderGeo.dispose();
       springGeo.dispose();
     };
-  }, [upperHousingGeo, upperShoulderGeo, springGeo]);
+  }, [upperHousingGeo, springGeo]);
 
   // Materials recreated only when clipping/opacity/side change cleanly
   const materials = useMemo(() => {
@@ -226,9 +214,8 @@ export function SwitchPreview3D({
   // Fit stem cross slightly smaller than socket tolerance for clear visual clearance
   const crossArmLen = Math.max(3.6, Math.min(4.1, tolerances.stemCrossLengthMm - 0.15));
   const crossArmThick = Math.max(1.0, Math.min(1.25, tolerances.stemCrossWidthMm - 0.18));
-  const crossHeight = 4.0;
+  const crossHeight = MX_STEM_PROTRUSION_MM;
   const plateLipZ = -tolerances.plateThicknessMm;
-  const springScaleZ = Math.max(0.32, (4.6 - clampedPress * 0.65) / 4.6);
 
   return (
     <group position={[0, 0, positionZ]} name="mx-blue-switch">
@@ -305,10 +292,10 @@ export function SwitchPreview3D({
 
       {/* === INTERNAL SPRING (compresses with click) === */}
       <mesh
+        ref={springRef}
         geometry={springGeo}
         material={materials.springSteel}
         position={[0, 0, -2.4]}
-        scale={[1, 1, springScaleZ]}
       />
 
       {/* === UPPER HOUSING (smoky translucent + side retention clips) === */}
@@ -335,17 +322,16 @@ export function SwitchPreview3D({
         )),
       )}
 
-      {/* Tapered translucent upper shell (skirt in base pocket + narrow upper pyramid) */}
-      <mesh geometry={upperShoulderGeo} material={materials.upperHousing} receiveShadow />
+      {/* Tapered translucent upper shell */}
       <mesh geometry={upperHousingGeo} material={materials.upperHousing} receiveShadow />
 
       {/* Top guide rim */}
-      <mesh position={[0, 0, SWITCH_HOUSING_TOP_OFFSET_MM - 0.15]} material={materials.upperFlange}>
-        <boxGeometry args={[9.4, 7.6, 0.35]} />
+      <mesh position={[0, 0, MX_HOUSING_TOP_MM - 0.175]} material={materials.upperFlange}>
+        <boxGeometry args={[MX_HOUSING_TOP_SIZE_MM.x, MX_HOUSING_TOP_SIZE_MM.y, 0.35]} />
       </mesh>
 
       {/* === MOVING MX BLUE CLICKY STEM (+ cross) === */}
-      <group position={[0, 0, -clampedPress]} name="mx-blue-stem">
+      <group ref={stemRef} name="mx-blue-stem">
         {/* Lower internal slider plunger visible through smoky housing */}
         <mesh
           position={[0, 0, 2.9]}
@@ -355,9 +341,9 @@ export function SwitchPreview3D({
           <boxGeometry args={[6.9, 5.4, 5.8]} />
         </mesh>
 
-        {/* Blue click-jacket collar visible just above the housing */}
+        {/* Blue click-jacket collar, flush with the housing: the cap post rests on it */}
         <mesh
-          position={[0, 0, SWITCH_HOUSING_TOP_OFFSET_MM - 0.1]}
+          position={[0, 0, MX_HOUSING_TOP_MM - 0.425]}
           material={materials.stemBlue}
           castShadow
         >
@@ -366,7 +352,7 @@ export function SwitchPreview3D({
 
         {/* '+' Cross stem horizontal arm (X axis) */}
         <mesh
-          position={[0, 0, SWITCH_STEM_TOP_OFFSET_MM - crossHeight / 2]}
+          position={[0, 0, STEM_TIP_MM - crossHeight / 2]}
           material={materials.stemBlue}
           castShadow
           receiveShadow
@@ -376,7 +362,7 @@ export function SwitchPreview3D({
 
         {/* '+' Cross stem vertical arm (Y axis) */}
         <mesh
-          position={[0, 0, SWITCH_STEM_TOP_OFFSET_MM - crossHeight / 2]}
+          position={[0, 0, STEM_TIP_MM - crossHeight / 2]}
           material={materials.stemBlue}
           castShadow
           receiveShadow
@@ -386,13 +372,13 @@ export function SwitchPreview3D({
 
         {/* Subtle bevel cap highlight at top of stem cross */}
         <mesh
-          position={[0, 0, SWITCH_STEM_TOP_OFFSET_MM - 0.08]}
+          position={[0, 0, STEM_TIP_MM - 0.08]}
           material={materials.stemCollar}
         >
           <boxGeometry args={[crossArmLen * 0.86, crossArmThick * 0.86, 0.16]} />
         </mesh>
         <mesh
-          position={[0, 0, SWITCH_STEM_TOP_OFFSET_MM - 0.08]}
+          position={[0, 0, STEM_TIP_MM - 0.08]}
           material={materials.stemCollar}
         >
           <boxGeometry args={[crossArmThick * 0.86, crossArmLen * 0.86, 0.16]} />

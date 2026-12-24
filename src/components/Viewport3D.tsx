@@ -1,4 +1,12 @@
-import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import { Grid, Html, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
@@ -18,25 +26,21 @@ import type {
   ColorLayerSpec,
   KeyringConfig,
   Mesh3DConfig,
-  MeshSwitchStyle,
   MeshTransformSummary,
   SwitchTolerances,
   ViewportViewMode,
 } from '../types/clicker';
-import { buildMeshOrientationMatrix } from '../generators/meshConverter';
+import { buildMeshOrientationMatrix } from '../generators/meshFit';
 import {
   HIDDEN_BASE_FLOOR_MM,
-  HIDDEN_SWITCH_POCKET_DEPTH_MM,
   computeCrownKeyringTransform,
+  computeSideKeyringPose,
   getBaseHeightMm,
   getHiddenBaseHeightMm,
-} from '../cad/mxGeometry';
-import {
-  SWITCH_HOUSING_TOP_OFFSET_MM,
-  SWITCH_MAX_TRAVEL_MM,
-  SWITCH_STEM_TOP_OFFSET_MM,
-  SwitchPreview3D,
-} from './SwitchPreview3D';
+  getHiddenPocketDepthMm,
+} from '../cad/mxLayout';
+import { MX_HOUSING_TOP_MM, MX_STEM_PROTRUSION_MM, MX_TRAVEL_MM } from '../cad/mxSwitch';
+import { SwitchPreview3D, type SwitchPreviewHandle } from './SwitchPreview3D';
 
 export interface MeshLivePreviewState {
   active: boolean;
@@ -45,15 +49,9 @@ export interface MeshLivePreviewState {
   summary: MeshTransformSummary;
 }
 
-export interface ViewportAssemblyConfig {
-  switchStyle: MeshSwitchStyle;
-  clickGapMm: number;
-}
-
 export interface KeyringLivePreviewState {
   active: boolean;
   keyring: KeyringConfig;
-  committedKeyring: KeyringConfig;
 }
 
 export interface Viewport3DProps {
@@ -65,7 +63,6 @@ export interface Viewport3DProps {
   buildingLabel?: string;
   baseColorHex?: string;
   meshLivePreview?: MeshLivePreviewState | null;
-  assemblyConfig?: ViewportAssemblyConfig | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
   hideTopToolbar?: boolean;
   soundEnabled?: boolean;
@@ -81,6 +78,15 @@ interface DimensionsMm {
 
 const DEFAULT_CAMERA_POS = new THREE.Vector3(58, 48, 58);
 const DEFAULT_TARGET_POS = new THREE.Vector3(0, 10, 0);
+
+/** Default view, moved back only as far as a tall or wide assembly needs to clear the panels. */
+function frameAssembly(heightMm: number, spanMm: number): { goalPos: THREE.Vector3; goalTarget: THREE.Vector3 } {
+  const zoom = THREE.MathUtils.clamp(Math.max((0.95 * heightMm + 0.42 * spanMm) / 47, spanMm / 48), 1, 2.6);
+  const goalTarget = DEFAULT_TARGET_POS.clone();
+  goalTarget.y += Math.max(0, (heightMm - 28) / 2);
+  const goalPos = DEFAULT_CAMERA_POS.clone().sub(DEFAULT_TARGET_POS).multiplyScalar(zoom).add(goalTarget);
+  return { goalPos, goalTarget };
+}
 const PLATE_TARGET_POS = new THREE.Vector3(0, 5, 0);
 const PLATE_CAMERA_POS = new THREE.Vector3(0, 92, 112);
 
@@ -233,68 +239,41 @@ function useMxBlueAudio() {
 }
 
 /**
- * Clones cap geometry as non-indexed and paints flat filament-change vertex colors
- * matching buildResult.colorLayers by each triangle's Z centroid.
+ * Wraps the cap for display: shares its position/normal buffers and only adds a colour attribute,
+ * so repainting a filament never copies the mesh.
  */
-function buildColoredCapGeometry(
-  source: THREE.BufferGeometry,
-  colorLayers: ColorLayerSpec[],
-): THREE.BufferGeometry {
-  const cloned = source.index ? source.toNonIndexed() : source.clone();
-  const pos = cloned.getAttribute('position');
-  const count = pos ? pos.count : 0;
+function createPaintableCapGeometry(source: THREE.BufferGeometry): THREE.BufferGeometry {
+  const geometry = new THREE.BufferGeometry();
+  const position = source.getAttribute('position');
+  geometry.setAttribute('position', position);
+  geometry.setAttribute('normal', source.getAttribute('normal'));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(position.count * 3), 3));
+  geometry.boundingBox = source.boundingBox;
+  geometry.boundingSphere = source.boundingSphere;
+  return geometry;
+}
 
-  if (count === 0) {
-    return cloned;
-  }
+/** Paints each triangle with the filament of the layer its centroid falls in. */
+function paintCapGeometry(geometry: THREE.BufferGeometry, colorLayers: ColorLayerSpec[]): void {
+  const position = geometry.getAttribute('position').array as Float32Array;
+  const colorAttr = geometry.getAttribute('color') as THREE.BufferAttribute;
+  const colors = colorAttr.array as Float32Array;
+  const layers = [...colorLayers].sort((a, b) => a.zStartMm - b.zStartMm);
+  const palette = layers.map((layer) => new THREE.Color(layer.colorHex || '#38bdf8'));
+  if (palette.length === 0) palette.push(new THREE.Color('#38bdf8'));
 
-  const sortedLayers = [...colorLayers].sort((a, b) => a.zStartMm - b.zStartMm);
-  const layerColors = sortedLayers.map((layer) => new THREE.Color(layer.colorHex || '#38bdf8'));
-  const fallbackColor = layerColors[0] ?? new THREE.Color('#38bdf8');
-  const colors = new Float32Array(count * 3);
-
-  for (let i = 0; i < count; i += 3) {
-    if (i + 2 >= count) break;
-    const zCentroid = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
-
-    let chosen = fallbackColor;
-    if (sortedLayers.length > 0) {
-      let matched = false;
-      for (let l = 0; l < sortedLayers.length; l++) {
-        const layer = sortedLayers[l];
-        const isLast = l === sortedLayers.length - 1;
-        if (
-          zCentroid >= layer.zStartMm - 0.02 &&
-          (zCentroid < layer.zEndMm + 0.001 || (isLast && zCentroid >= layer.zStartMm - 0.02))
-        ) {
-          chosen = layerColors[l];
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) {
-        if (zCentroid < sortedLayers[0].zStartMm) {
-          chosen = layerColors[0];
-        } else {
-          chosen = layerColors[layerColors.length - 1];
-        }
-      }
-    }
-
-    for (let v = 0; v < 3; v++) {
-      const idx = (i + v) * 3;
-      colors[idx] = chosen.r;
-      colors[idx + 1] = chosen.g;
-      colors[idx + 2] = chosen.b;
+  for (let p = 0; p < position.length; p += 9) {
+    const z = (position[p + 2] + position[p + 5] + position[p + 8]) / 3;
+    let index = 0;
+    while (index + 1 < layers.length && z >= layers[index].zEndMm + 0.001) index++;
+    const { r, g, b } = palette[index];
+    for (let v = p; v < p + 9; v += 3) {
+      colors[v] = r;
+      colors[v + 1] = g;
+      colors[v + 2] = b;
     }
   }
-
-  cloned.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  if (!cloned.getAttribute('normal')) {
-    cloned.computeVertexNormals();
-  }
-  cloned.computeBoundingBox();
-  return cloned;
+  colorAttr.needsUpdate = true;
 }
 
 function getGeometryMetrics(geometry: THREE.BufferGeometry | null): {
@@ -329,7 +308,6 @@ interface SceneContentProps {
   viewMode: ViewportViewMode;
   baseColorHex: string;
   meshLivePreview?: MeshLivePreviewState | null;
-  assemblyConfig?: ViewportAssemblyConfig | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
   explodedRatio: number;
   sectionOffsetMm: number;
@@ -342,98 +320,71 @@ interface SceneContentProps {
 }
 
 function KeyringGhostOverlay({
-  keyringPreview,
-  capGeometry,
-  baseMetrics,
+  keyring,
+  buildResult,
+  baseHeightMm,
   basePos,
   capPos,
 }: {
-  keyringPreview: KeyringLivePreviewState;
-  capGeometry: THREE.BufferGeometry | null;
-  baseMetrics: { dims: DimensionsMm; center: THREE.Vector3; minZ: number; maxZ: number } | null;
+  keyring: KeyringConfig;
+  buildResult: ClickerBuildResult;
+  baseHeightMm: number;
   basePos: [number, number, number];
   capPos: [number, number, number];
 }) {
-  const { keyring, committedKeyring } = keyringPreview;
-  if (!keyring.enabled) return null;
+  const { capGeometry, capBodyVertexCount, keyringAnchors } = buildResult;
 
-  const tubeRadius = Math.max(0.7, keyring.wallThicknessMm / 2);
-  const innerRadius = Math.max(1.0, keyring.innerDiameterMm / 2);
-  const majorRadius = innerRadius + tubeRadius;
-  const outerRadius = majorRadius + tubeRadius;
+  // Tapa sin la argolla ya fusionada: el aro fantasma se apoya en la figura, no en el aro anterior
+  const capBody = useMemo(() => {
+    const position = capGeometry.getAttribute('position').array as Float32Array;
+    const body = new THREE.BufferGeometry();
+    const count = capBodyVertexCount ?? position.length / 3;
+    body.setAttribute('position', new THREE.BufferAttribute(position.subarray(0, count * 3), 3));
+    return body;
+  }, [capGeometry, capBodyVertexCount]);
 
-  if (keyring.position === 'crown' && capGeometry) {
-    const pose = computeCrownKeyringTransform(keyring, capGeometry);
-    if (!pose) return null;
-
-    // Si la geometría actual ya tiene un aro crown fusionado, restamos la altura de ese aro previo
-    // para mantener la vista previa anclada a la superficie real de la cabeza al arrastrar Z.
-    let adjustZ = 0;
-    if (committedKeyring.enabled && committedKeyring.position === 'crown') {
-      const oldTube = Math.max(0.7, committedKeyring.wallThicknessMm / 2);
-      const oldInner = Math.max(1.0, committedKeyring.innerDiameterMm / 2);
-      const oldOuter = oldInner + oldTube * 2;
-      const oldCenterToTop = oldOuter * 1.62 + (committedKeyring.offsetZMm || 0);
-      if (Math.hypot(keyring.offsetXMm - committedKeyring.offsetXMm, keyring.offsetYMm - committedKeyring.offsetYMm) < oldOuter) {
-        adjustZ = -Math.max(0, oldCenterToTop);
-      }
+  const ring = useMemo(() => {
+    if (!keyring.enabled) return null;
+    if (keyring.position === 'crown') {
+      const pose = computeCrownKeyringTransform(keyring, capBody);
+      if (!pose) return null;
+      return {
+        origin: capPos,
+        center: pose.position,
+        rotation: [Math.PI / 2, 0, pose.rotateZRad] as [number, number, number],
+        torus: [pose.majorRadius, pose.tubeRadius, 16, 32] as [number, number, number, number],
+        opacity: 0.78,
+      };
     }
+    const pose = keyringAnchors && computeSideKeyringPose(keyring, keyringAnchors, baseHeightMm);
+    if (!pose) return null;
+    const tube = Math.max(0.7, keyring.wallThicknessMm / 2);
+    return {
+      origin: basePos,
+      center: pose.holeCenter,
+      rotation: [0, 0, 0] as [number, number, number],
+      torus: [pose.innerRadius + tube, tube, 14, 28] as [number, number, number, number],
+      opacity: 0.72,
+    };
+  }, [keyring, capBody, keyringAnchors, baseHeightMm, basePos, capPos]);
 
-    return (
-      <mesh
-        position={[
-          capPos[0] + pose.position[0],
-          capPos[1] + pose.position[1],
-          capPos[2] + pose.position[2] + adjustZ,
-        ]}
-        rotation={[Math.PI / 2, 0, pose.rotateZRad]}
-      >
-        <torusGeometry args={[pose.majorRadius, pose.tubeRadius, 16, 32]} />
-        <meshStandardMaterial
-          color="#fbbf24"
-          emissive="#f59e0b"
-          emissiveIntensity={0.45}
-          transparent
-          opacity={0.78}
-          depthWrite={false}
-        />
-      </mesh>
-    );
-  }
-
-  // Vista previa fantasma lateral (top / left / right / corner)
-  const hx = (baseMetrics?.dims.x ?? 24) / 2;
-  const hy = (baseMetrics?.dims.y ?? 24) / 2;
-  const height = Math.min(Math.max(2.0, baseMetrics?.dims.z ?? 12.6), 6.4);
-  let lx = 0;
-  let ly = 0;
-  if (keyring.position === 'top') {
-    ly = hy + innerRadius + 0.5;
-  } else if (keyring.position === 'left') {
-    lx = -hx - innerRadius - 0.5;
-  } else if (keyring.position === 'right') {
-    lx = hx + innerRadius + 0.5;
-  } else {
-    lx = hx * 0.88 + (innerRadius + 0.5) * 0.707;
-    ly = hy * 0.88 + (innerRadius + 0.5) * 0.707;
-  }
-
+  if (!ring) return null;
   return (
     <mesh
       position={[
-        basePos[0] + lx + (keyring.offsetXMm || 0),
-        basePos[1] + ly + (keyring.offsetYMm || 0),
-        basePos[2] + height / 2 + Math.max(0, keyring.offsetZMm || 0),
+        ring.origin[0] + ring.center[0],
+        ring.origin[1] + ring.center[1],
+        ring.origin[2] + ring.center[2],
       ]}
-      rotation={[0, 0, THREE.MathUtils.degToRad(keyring.rotateZDeg || 0)]}
+      rotation={ring.rotation}
     >
-      <torusGeometry args={[majorRadius, tubeRadius, 14, 28]} />
+      <torusGeometry args={ring.torus} />
       <meshStandardMaterial
         color="#fbbf24"
         emissive="#f59e0b"
         emissiveIntensity={0.45}
         transparent
-        opacity={0.72}
+        opacity={ring.opacity}
         depthWrite={false}
       />
     </mesh>
@@ -450,6 +401,7 @@ function MeshLivePreviewLayer({
   clippingPlanes: THREE.Plane[];
 }) {
   const groupRef = useRef<THREE.Group | null>(null);
+  const invalidate = useThree((state) => state.invalidate);
   const { sourceGeometry, config, summary } = preview;
 
   useEffect(() => {
@@ -469,7 +421,8 @@ function MeshLivePreviewLayer({
     grp.matrix.copy(transMat).multiply(scaleMat).multiply(orient);
     grp.matrixAutoUpdate = false;
     grp.matrixWorldNeedsUpdate = true;
-  }, [config, summary]);
+    invalidate();
+  }, [config, summary, invalidate]);
 
   const previewMaterial = useMemo(() => {
     return new THREE.MeshStandardMaterial({
@@ -486,7 +439,7 @@ function MeshLivePreviewLayer({
   const isHiddenPreview =
     config.convertMode === 'split' && config.switchStyle === 'hidden';
   const guideHeightMm = isHiddenPreview
-    ? getHiddenBaseHeightMm(tolerances) - HIDDEN_BASE_FLOOR_MM
+    ? getHiddenBaseHeightMm(tolerances, config.clickGapMm) - HIDDEN_BASE_FLOOR_MM
     : getBaseHeightMm(tolerances);
 
   const wireframeEdgesGeo = useMemo(() => {
@@ -515,7 +468,7 @@ function MeshLivePreviewLayer({
   const baseHeightMm = getBaseHeightMm(tolerances);
   const planeSpan = Math.max(summary.widthMm, summary.depthMm, 36) + 14;
   const cutPlaneZ = config.convertMode === 'split' ? summary.cutZMm : baseHeightMm;
-  const switchZ = isHiddenPreview ? cutPlaneZ - HIDDEN_SWITCH_POCKET_DEPTH_MM : cutPlaneZ;
+  const switchZ = isHiddenPreview ? cutPlaneZ - getHiddenPocketDepthMm(config.clickGapMm) : cutPlaneZ;
 
   return (
     <group name="mesh-live-preview">
@@ -573,7 +526,6 @@ function SceneContent({
   viewMode,
   baseColorHex,
   meshLivePreview,
-  assemblyConfig,
   keyringLivePreview,
   explodedRatio,
   sectionOffsetMm,
@@ -584,10 +536,16 @@ function SceneContent({
   playDownstroke,
   playUpstroke,
 }: SceneContentProps) {
-  const { camera } = useThree();
+  const camera = useThree((state) => state.camera);
+  const invalidate = useThree((state) => state.invalidate);
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   const [capHovered, setCapHovered] = useState(false);
-  const [pressOffsetMm, setPressOffsetMm] = useState(0);
+  const capMeshRef = useRef<THREE.Mesh>(null);
+  const switchRef = useRef<SwitchPreviewHandle>(null);
+  /** Resting Z of the cap; the click animation moves the meshes directly, without re-rendering. */
+  const capRestZRef = useRef(0);
+  /** Assembled height and widest footprint (mm), for framing the camera. */
+  const assemblySizeRef = useRef<[heightMm: number, spanMm: number]>([28, 34]);
 
   // Set initial OrbitControls target once so re-renders never override user camera panning
   useEffect(() => {
@@ -629,8 +587,9 @@ function SceneContent({
         upstrokePlayed: false,
       };
       playDownstroke(soundEnabled);
+      invalidate();
     }
-  }, [pressTriggerCount, playDownstroke, soundEnabled]);
+  }, [pressTriggerCount, playDownstroke, soundEnabled, invalidate]);
 
   useEffect(() => {
     document.body.style.cursor = capHovered ? 'pointer' : '';
@@ -649,25 +608,29 @@ function SceneContent({
         goalTarget: PLATE_TARGET_POS.clone(),
       };
     } else if (viewMode !== 'plate' && prevViewModeRef.current === 'plate') {
-      camTransitionRef.current = {
-        active: true,
-        goalPos: DEFAULT_CAMERA_POS.clone(),
-        goalTarget: DEFAULT_TARGET_POS.clone(),
-      };
+      camTransitionRef.current = { active: true, ...frameAssembly(...assemblySizeRef.current) };
     }
     prevViewModeRef.current = viewMode;
-  }, [viewMode]);
+    invalidate();
+  }, [viewMode, invalidate]);
 
   useEffect(() => {
     if (resetCameraSignal === 0) return;
-    const isPlate = viewMode === 'plate';
-    camTransitionRef.current = {
-      active: true,
-      goalPos: (isPlate ? PLATE_CAMERA_POS : DEFAULT_CAMERA_POS).clone(),
-      goalTarget: (isPlate ? PLATE_TARGET_POS : DEFAULT_TARGET_POS).clone(),
-    };
-  }, [resetCameraSignal, viewMode]);
+    camTransitionRef.current =
+      viewMode === 'plate'
+        ? { active: true, goalPos: PLATE_CAMERA_POS.clone(), goalTarget: PLATE_TARGET_POS.clone() }
+        : { active: true, ...frameAssembly(...assemblySizeRef.current) };
+    invalidate();
+    // Only on the signal: changing the view must not undo the user's camera
+  }, [resetCameraSignal]);
 
+  const applyPress = (offsetMm: number): void => {
+    const pressed = viewMode === 'plate' ? 0 : offsetMm;
+    if (capMeshRef.current) capMeshRef.current.position.z = capRestZRef.current - pressed;
+    switchRef.current?.setPress(pressed);
+  };
+
+  // The canvas renders on demand: every animated frame asks for the next one
   useFrame((_, rawDelta) => {
     const dt = Math.min(rawDelta, 0.05);
 
@@ -684,9 +647,9 @@ function SceneContent({
       if (t < downDuration) {
         // Fast crisp press-down (ease-in-quad to mimic tactile break)
         const p = t / downDuration;
-        nextOffset = SWITCH_MAX_TRAVEL_MM * (p * p * (1.25 - 0.25 * p));
+        nextOffset = MX_TRAVEL_MM * (p * p * (1.25 - 0.25 * p));
       } else if (t < downDuration + holdDuration) {
-        nextOffset = SWITCH_MAX_TRAVEL_MM;
+        nextOffset = MX_TRAVEL_MM;
       } else if (t < downDuration + holdDuration + upDuration) {
         if (!anim.upstrokePlayed) {
           anim.upstrokePlayed = true;
@@ -696,15 +659,12 @@ function SceneContent({
         // Damped spring overshoot return
         const decay = Math.exp(-5.4 * p);
         const wave = Math.cos(p * Math.PI * 1.45);
-        nextOffset = Math.max(0, SWITCH_MAX_TRAVEL_MM * decay * wave);
+        nextOffset = Math.max(0, MX_TRAVEL_MM * decay * wave);
       } else {
         anim.active = false;
-        nextOffset = 0;
-        setPressOffsetMm(0);
-        return;
       }
-
-      setPressOffsetMm((prev) => (Math.abs(prev - nextOffset) > 0.004 ? nextOffset : prev));
+      applyPress(nextOffset);
+      invalidate();
     }
 
     // 2. Camera reset/mode lerp
@@ -723,14 +683,21 @@ function SceneContent({
         controlsRef.current.update();
         trans.active = false;
       }
+      invalidate();
     }
   });
 
-  // Build vertex-colored cap geometry copy and dispose cleanly on change/unmount
-  const coloredCapGeometry = useMemo(() => {
-    if (!buildResult?.capGeometry) return null;
-    return buildColoredCapGeometry(buildResult.capGeometry, buildResult.colorLayers);
-  }, [buildResult?.capGeometry, buildResult?.colorLayers]);
+  // Paintable cap view: rebuilt only when the mesh changes, repainted in place on colour changes
+  const coloredCapGeometry = useMemo(
+    () => (buildResult?.capGeometry ? createPaintableCapGeometry(buildResult.capGeometry) : null),
+    [buildResult?.capGeometry],
+  );
+
+  useLayoutEffect(() => {
+    if (!coloredCapGeometry || !buildResult) return;
+    paintCapGeometry(coloredCapGeometry, buildResult.colorLayers);
+    invalidate();
+  }, [coloredCapGeometry, buildResult?.colorLayers, invalidate]);
 
   useEffect(() => {
     return () => {
@@ -742,7 +709,8 @@ function SceneContent({
   const clippingPlane = useMemo(() => new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0), []);
   useEffect(() => {
     clippingPlane.constant = sectionOffsetMm;
-  }, [clippingPlane, sectionOffsetMm]);
+    invalidate();
+  }, [clippingPlane, sectionOffsetMm, invalidate]);
 
   const activeClippingPlanes = useMemo(() => {
     return viewMode === 'section' ? [clippingPlane] : [];
@@ -816,30 +784,15 @@ function SceneContent({
   );
   const capMetrics = useMemo(() => getGeometryMetrics(coloredCapGeometry), [coloredCapGeometry]);
 
-  const isHiddenAssembly = assemblyConfig?.switchStyle === 'hidden';
-  const isCompactSplitAssembly = assemblyConfig?.switchStyle === 'compact';
-
-  const baseHeightMm =
-    baseMetrics?.dims.z ??
-    (isHiddenAssembly
-      ? getHiddenBaseHeightMm(tolerances)
-      : 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm);
-
-  // Switch mounting height & cap resting height:
-  // - hidden: switch plate sits 2.6 mm below cutZ (housing top = cutZ + 4.0, '+' stem tip = cutZ + 8.0).
-  //           Cap rests at cutZ + clickGapMm (default 4.2 mm) so the '+' stem engages 4.0 mm inside the
-  //           cap cross socket, and pressing 4.0 mm closes flush to cutZ + 0.2 mm without collision.
-  // - compact: switch rests on top of base; solid cap sits cleanly above switch housing.
-  // - default (templates/2.5D/cap-only): skirt sits around stem tip.
-  const switchBaseZ = isHiddenAssembly
-    ? baseHeightMm - HIDDEN_SWITCH_POCKET_DEPTH_MM
-    : baseHeightMm;
-
-  const capSeatZ = isHiddenAssembly
-    ? baseHeightMm + (assemblyConfig?.clickGapMm ?? 4.2)
-    : isCompactSplitAssembly
-    ? baseHeightMm + SWITCH_HOUSING_TOP_OFFSET_MM + Math.max(0.2, (assemblyConfig?.clickGapMm ?? 4.2) - 2.5)
-    : baseHeightMm + (SWITCH_STEM_TOP_OFFSET_MM - Math.min(tolerances.stemDepthMm, 4.0));
+  // Mounting plate: at the base top, or sunk in the pocket when the switch is hidden.
+  // The cap rests where the '+' tip meets the slot ceiling and travels 4.0 mm from there.
+  const baseHeightMm = baseMetrics?.dims.z ?? getBaseHeightMm(tolerances);
+  const switchBaseZ = baseHeightMm - (buildResult?.plateDepthMm ?? 0);
+  const capSeatZ =
+    switchBaseZ +
+    MX_HOUSING_TOP_MM +
+    MX_STEM_PROTRUSION_MM -
+    Math.min(tolerances.stemDepthMm, MX_STEM_PROTRUSION_MM);
 
   // Exploded separations
   const switchLiftMm = viewMode === 'exploded' ? explodedRatio * 22 : 0;
@@ -851,22 +804,26 @@ function SceneContent({
   const capWidthX = capMetrics?.dims.x ?? 32;
   const totalPlateSpan = baseWidthX + plateGapMm + capWidthX;
 
-  const basePos: [number, number, number] =
-    viewMode === 'plate'
-      ? [-totalPlateSpan / 2 + baseWidthX / 2 - (baseMetrics?.center.x ?? 0), -(baseMetrics?.center.y ?? 0), 0]
-      : [0, 0, 0];
+  const basePosX =
+    viewMode === 'plate' ? -totalPlateSpan / 2 + baseWidthX / 2 - (baseMetrics?.center.x ?? 0) : 0;
+  const basePosY = viewMode === 'plate' ? -(baseMetrics?.center.y ?? 0) : 0;
+  const basePos = useMemo<[number, number, number]>(() => [basePosX, basePosY, 0], [basePosX, basePosY]);
 
-  const capPos: [number, number, number] =
-    viewMode === 'plate'
-      ? [
-          totalPlateSpan / 2 - capWidthX / 2 - (capMetrics?.center.x ?? 0),
-          -(capMetrics?.center.y ?? 0),
-          0,
-        ]
-      : [0, 0, capSeatZ + capLiftMm - pressOffsetMm];
+  const capPosX =
+    viewMode === 'plate' ? totalPlateSpan / 2 - capWidthX / 2 - (capMetrics?.center.x ?? 0) : 0;
+  const capPosY = viewMode === 'plate' ? -(capMetrics?.center.y ?? 0) : 0;
+  const capPosZ = viewMode === 'plate' ? 0 : capSeatZ + capLiftMm;
+  const capPos = useMemo<[number, number, number]>(
+    () => [capPosX, capPosY, capPosZ],
+    [capPosX, capPosY, capPosZ],
+  );
+  capRestZRef.current = capPosZ;
+  assemblySizeRef.current = [
+    capSeatZ + (capMetrics?.dims.z ?? 9),
+    Math.max(baseWidthX, capWidthX, baseMetrics?.dims.y ?? 0, capMetrics?.dims.y ?? 0),
+  ];
 
   const switchPosZ = switchBaseZ + switchLiftMm;
-  const effectivePressMm = viewMode === 'plate' ? 0 : pressOffsetMm;
 
   const handleCapPointerDown = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
@@ -976,8 +933,8 @@ function SceneContent({
             {/* Blue MX Switch inside socket (hidden in OrcaSlicer plate mode) */}
             {viewMode !== 'plate' && (
               <SwitchPreview3D
+                ref={switchRef}
                 tolerances={tolerances}
-                pressOffsetMm={effectivePressMm}
                 positionZ={switchPosZ}
                 clippingPlanes={activeClippingPlanes}
               />
@@ -986,6 +943,7 @@ function SceneContent({
             {/* Cap mesh (vertex-colored filament layers, clickable to test click!) */}
             {coloredCapGeometry && (
               <mesh
+                ref={capMeshRef}
                 geometry={coloredCapGeometry}
                 material={capMaterial}
                 position={capPos}
@@ -1003,11 +961,11 @@ function SceneContent({
             )}
 
             {/* Live GPU preview ghost ring when dragging keyring sliders */}
-            {keyringLivePreview?.active && (
+            {keyringLivePreview?.active && buildResult && (
               <KeyringGhostOverlay
-                keyringPreview={keyringLivePreview}
-                capGeometry={buildResult?.capGeometry ?? null}
-                baseMetrics={baseMetrics}
+                keyring={keyringLivePreview.keyring}
+                buildResult={buildResult}
+                baseHeightMm={baseHeightMm}
                 basePos={basePos}
                 capPos={capPos}
               />
@@ -1090,7 +1048,6 @@ export function Viewport3D({
   buildingLabel,
   baseColorHex = '#334155',
   meshLivePreview = null,
-  assemblyConfig = null,
   keyringLivePreview = null,
   hideTopToolbar = false,
   soundEnabled: soundEnabledProp,
@@ -1145,7 +1102,8 @@ export function Viewport3D({
 
       {/* 3D Canvas */}
       <Canvas
-        shadows
+        shadows="percentage"
+        frameloop="demand"
         dpr={[1, 2]}
         camera={{
           position: [DEFAULT_CAMERA_POS.x, DEFAULT_CAMERA_POS.y, DEFAULT_CAMERA_POS.z],
@@ -1166,7 +1124,6 @@ export function Viewport3D({
           viewMode={viewMode}
           baseColorHex={baseColorHex}
           meshLivePreview={meshLivePreview}
-          assemblyConfig={assemblyConfig}
           keyringLivePreview={keyringLivePreview}
           explodedRatio={explodedPercent / 100}
           sectionOffsetMm={sectionOffsetMm}

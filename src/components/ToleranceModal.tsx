@@ -14,6 +14,13 @@ import {
   type SwitchTolerances,
   type TolerancePreset,
 } from '../types/clicker';
+import {
+  TOLERANCE_LIMITS,
+  clampTolerances,
+  getBaseHeightMm,
+  getCapBaseHeightMm,
+} from '../cad/mxLayout';
+import { TOLERANCE_TEST_MINUTES } from '../cad/printMetrics';
 
 export const TOLERANCE_PRESETS_STORAGE_KEY = 'clickerforge_tolerance_presets_v1';
 
@@ -65,8 +72,6 @@ interface ToleranceFieldDef {
   key: keyof SwitchTolerances;
   label: string;
   description: string;
-  min: number;
-  max: number;
   step: number;
   group: 'socket' | 'stem' | 'print';
 }
@@ -76,8 +81,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'socketSizeMm',
     label: 'Lado socket MX',
     description: 'Encaje del switch en la base (13.90–14.60 mm).',
-    min: 13.9,
-    max: 14.6,
     step: 0.01,
     group: 'socket',
   },
@@ -85,8 +88,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'plateThicknessMm',
     label: 'Grosor labio MX',
     description: 'Espesor donde traban las pestañas laterales.',
-    min: 1.1,
-    max: 2.0,
     step: 0.05,
     group: 'socket',
   },
@@ -94,8 +95,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'innerCavityDepthMm',
     label: 'Cámara inferior',
     description: 'Profundidad libre para cuerpo y pines.',
-    min: 7.0,
-    max: 12.5,
     step: 0.1,
     group: 'socket',
   },
@@ -103,8 +102,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'stemCrossLengthMm',
     label: 'Largo cruz (+)',
     description: 'Longitud de cada brazo de la cavidad.',
-    min: 3.85,
-    max: 4.5,
     step: 0.01,
     group: 'stem',
   },
@@ -112,8 +109,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'stemCrossWidthMm',
     label: 'Ancho cruz (+)',
     description: 'Firmeza de agarre sobre el vástago MX.',
-    min: 1.1,
-    max: 1.65,
     step: 0.01,
     group: 'stem',
   },
@@ -121,8 +116,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'stemOuterDiameterMm',
     label: 'Ø exterior vástago',
     description: 'Cilindro protector alrededor de la cruz (+).',
-    min: 5.0,
-    max: 6.4,
     step: 0.05,
     group: 'stem',
   },
@@ -130,8 +123,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'stemDepthMm',
     label: 'Profundidad vástago',
     description: 'Largo interno de la ranura en cruz (+).',
-    min: 3.2,
-    max: 4.8,
     step: 0.05,
     group: 'stem',
   },
@@ -139,8 +130,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'capTravelClearanceMm',
     label: 'Holgura recorrido',
     description: 'Margen vertical para click limpio.',
-    min: 0.8,
-    max: 3.5,
     step: 0.05,
     group: 'print',
   },
@@ -148,8 +137,6 @@ const TOLERANCE_FIELDS: ToleranceFieldDef[] = [
     key: 'layerHeightMm',
     label: 'Altura capa OrcaSlicer',
     description: 'Calcula el número exacto de cada pausa M600.',
-    min: 0.08,
-    max: 0.32,
     step: 0.04,
     group: 'print',
   },
@@ -196,8 +183,9 @@ export function ToleranceModal({
   if (!open) return null;
 
   const activePreset = presets.find((p) => p.id === activePresetId);
-  const baseHeightMm = 1.6 + tolerances.innerCavityDepthMm + tolerances.plateThicknessMm;
-  const capHeightMm = tolerances.stemDepthMm + tolerances.capTravelClearanceMm + 2.2;
+  const printed = clampTolerances(tolerances);
+  const baseHeightMm = getBaseHeightMm(printed);
+  const capHeightMm = getCapBaseHeightMm(printed);
 
   const updateField = (key: keyof SwitchTolerances, value: number) => {
     if (!Number.isFinite(value)) return;
@@ -240,8 +228,8 @@ export function ToleranceModal({
                 <input
                   id={`tol-${field.key}`}
                   type="number"
-                  min={field.min}
-                  max={field.max}
+                  min={TOLERANCE_LIMITS[field.key][0]}
+                  max={TOLERANCE_LIMITS[field.key][1]}
                   step={field.step}
                   value={tolerances[field.key]}
                   onChange={(e) => updateField(field.key, parseFloat(e.target.value))}
@@ -253,9 +241,9 @@ export function ToleranceModal({
             <input
               type="range"
               className="cf-slider"
-              style={sliderPctStyle(tolerances[field.key], field.min, field.max)}
-              min={field.min}
-              max={field.max}
+              style={sliderPctStyle(tolerances[field.key], ...TOLERANCE_LIMITS[field.key])}
+              min={TOLERANCE_LIMITS[field.key][0]}
+              max={TOLERANCE_LIMITS[field.key][1]}
               step={field.step}
               value={tolerances[field.key]}
               onChange={(e) => updateField(field.key, parseFloat(e.target.value))}
@@ -429,7 +417,7 @@ export function ToleranceModal({
             className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] cursor-pointer"
           >
             <Download className="h-3.5 w-3.5 text-[#FF5C28]" />
-            Exportar Test de Tolerancia (8 min)
+            Exportar Test de Tolerancia (~{TOLERANCE_TEST_MINUTES} min)
           </button>
 
           <button

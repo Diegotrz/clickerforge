@@ -1,10 +1,9 @@
-import JSZip from 'jszip';
 import * as THREE from 'three';
 import type { ClickerBuildResult, SwitchTolerances } from '../types/clicker';
-import { computeMeshVolumeMm3 } from './csgOps';
-import { getBaseHeightMm } from './mxGeometry';
+import { getChamberDepthMm } from './mxLayout';
+import { estimatePrintMetrics } from './printMetrics';
 
-const PLA_DENSITY_G_PER_CM3 = 1.24;
+export { estimatePrintMetrics } from './printMetrics';
 
 function sanitizeAsciiHeader(text: string): string {
   return text.replace(/[^\x20-\x7E]/g, ' ').slice(0, 80).padEnd(80, ' ');
@@ -101,31 +100,6 @@ export function exportGeometryToBinarySTL(
   return buffer;
 }
 
-/**
- * Estima volumen total (cm³), gramos de PLA y tiempo aproximado de impresión en Creality K1 Max.
- * Densidad PLA = 1.24 g/cm³ * infillFactor.
- */
-export function estimatePrintMetrics(
-  baseGeometry: THREE.BufferGeometry,
-  capGeometry: THREE.BufferGeometry,
-  infillFactor = 0.45,
-): { volumeCm3: number; gramsPLA: number; estimatedMinutesK1Max: number } {
-  const safeInfill = Math.max(0.1, Math.min(1.0, infillFactor));
-  const baseVolMm3 = Math.abs(computeMeshVolumeMm3(baseGeometry));
-  const capVolMm3 = Math.abs(computeMeshVolumeMm3(capGeometry));
-
-  const volumeCm3 = Number(((baseVolMm3 + capVolMm3) / 1000).toFixed(2));
-  const gramsPLA = Number((volumeCm3 * PLA_DENSITY_G_PER_CM3 * safeInfill).toFixed(2));
-  // Creality K1 Max promedia ~2.4 min/cm³ en piezas pequeñas con cambios de perímetro + ~5 min calentamiento/malla
-  const estimatedMinutesK1Max = Math.max(6, Math.round(5 + volumeCm3 * 2.4 * (0.65 + safeInfill * 0.55)));
-
-  return {
-    volumeCm3,
-    gramsPLA,
-    estimatedMinutesK1Max,
-  };
-}
-
 function formatDimensionsMm(geometry: THREE.BufferGeometry): string {
   geometry.computeBoundingBox();
   const box = geometry.boundingBox;
@@ -147,7 +121,6 @@ export function generateOrcaSlicerInstructions(
   const metrics = estimatePrintMetrics(result.baseGeometry, result.capGeometry);
   const pauseLayers = result.colorLayers.slice(1);
   const layerH = tolerances.layerHeightMm;
-  const baseHeight = getBaseHeightMm(tolerances);
 
   const lines: string[] = [
     '================================================================',
@@ -157,7 +130,7 @@ export function generateOrcaSlicerInstructions(
     `Unidades: milímetros (mm) · Eje +Z arriba (no es necesario rotar)`,
     '',
     '1. DIMENSIONES Y ESTIMACIÓN',
-    `   - Base (base.stl): ${formatDimensionsMm(result.baseGeometry)} (altura nominal MX: ${baseHeight.toFixed(2)} mm)`,
+    `   - Base (base.stl): ${formatDimensionsMm(result.baseGeometry)}`,
     `   - Tapa (tapa.stl): ${formatDimensionsMm(result.capGeometry)}`,
     `   - Volumen total malla: ${metrics.volumeCm3.toFixed(2)} cm³`,
     `   - Filamento PLA estimado: ${result.estimatedGramsPLA.toFixed(2)} g`,
@@ -166,16 +139,17 @@ export function generateOrcaSlicerInstructions(
     '2. PERFIL RECOMENDADO (CREALITY K1 MAX)',
     '   - Impresora: Creality K1 Max (boquilla 0.4 mm)',
     '   - Material: PLA (210 °C boquilla / 60 °C cama)',
-    `   - Altura de capa: ${layerH.toFixed(2)} mm`,
-    '   - Perímetros / Paredes: 3 paredes (1.2 mm)',
+    `   - Altura de capa: ${layerH.toFixed(2)} mm (la primera capa también a ${layerH.toFixed(2)} mm: las pausas se cuentan así)`,
+    '   - Perímetros / Paredes: 3 paredes (1.2 mm), generador Arachne',
     '   - Capas superiores/inferiores: 4 capas',
     '   - Relleno: 15% - 25% Gyroid',
-    '   - Soportes: DESACTIVADOS (no requiere soportes)',
+    '   - Soportes: DESACTIVADOS. Las cavidades MX no los necesitan; en figuras STL/GLB con voladizos',
+    '     de más de 50° usa soportes de árbol "solo en la placa" (nunca dentro del hueco del switch).',
     '   - Brim: Opcional (solo si tu cama pierde adherencia)',
     '',
     '3. ORIENTACIÓN EN LA PLACA',
     '   - base.stl: Plana sobre Z = 0 (el socket MX queda hacia arriba).',
-    '   - tapa.stl: Boca arriba sobre Z = 0 (falda exterior y vástago "+" apoyan en la cama).',
+    '   - tapa.stl: Tal como se importa, sobre Z = 0 (el borde inferior y el vástago "+" apoyan en la cama).',
     '',
     '4. PAUSAS DE CAMBIO DE FILAMENTO (M600) — PARA tapa.stl',
   ];
@@ -190,16 +164,16 @@ export function generateOrcaSlicerInstructions(
       );
     }
     for (const layer of pauseLayers) {
-      const pauseNum = layer.pauseLayerNumber || Math.max(1, Math.round(layer.zStartMm / layerH));
       lines.push(
-        `   - Pausa M600 en Capa ${pauseNum} (Z = ${layer.zStartMm.toFixed(2)} mm): cambiar a ${layer.label} (${layer.colorHex}) [hasta Z=${layer.zEndMm.toFixed(2)} mm]`,
+        `   - Pausa M600 en Capa ${layer.pauseLayerNumber} (Z = ${layer.zStartMm.toFixed(2)} mm): cambiar a ${layer.label} (${layer.colorHex}) [hasta Z=${layer.zEndMm.toFixed(2)} mm]`,
       );
     }
     lines.push('');
     lines.push('   Cómo añadir la pausa en OrcaSlicer:');
     lines.push('   1) Lamina la pieza (Slice Plate).');
-    lines.push('   2) En la barra vertical de capas derecha, arrastra hasta la Capa indicada.');
-    lines.push('   3) Clic derecho en el icono "+" -> Añadir pausa (M600) o Cambio de filamento.');
+    lines.push('   2) En la barra vertical de capas, arrastra el control hasta la Capa indicada.');
+    lines.push('   3) Clic derecho sobre el control -> "Agregar pausa" (Add Pause). OrcaSlicer pausa');
+    lines.push('      ANTES de imprimir esa capa, así que es la primera del color nuevo.');
     lines.push('   4) Repite para cada pausa listada arriba y vuelve a laminar.');
   }
 
@@ -207,7 +181,7 @@ export function generateOrcaSlicerInstructions(
   lines.push('5. TOLERANCIAS MX APLICADAS');
   lines.push(`   - Socket superior: ${tolerances.socketSizeMm.toFixed(2)} x ${tolerances.socketSizeMm.toFixed(2)} mm`);
   lines.push(`   - Labio de anclaje: ${tolerances.plateThicknessMm.toFixed(2)} mm`);
-  lines.push(`   - Cámara inferior: ${tolerances.innerCavityDepthMm.toFixed(2)} mm`);
+  lines.push(`   - Cámara inferior: ${getChamberDepthMm(tolerances).toFixed(2)} mm (${(getChamberDepthMm(tolerances) + tolerances.plateThicknessMm).toFixed(2)} mm libres bajo la placa)`);
   lines.push(`   - Cruceta (+): ${tolerances.stemCrossLengthMm.toFixed(2)} x ${tolerances.stemCrossWidthMm.toFixed(2)} mm (prof. ${tolerances.stemDepthMm.toFixed(2)} mm)`);
   lines.push(`   - Diámetro exterior vástago: ${tolerances.stemOuterDiameterMm.toFixed(2)} mm`);
   lines.push(`   - Holgura de recorrido: ${tolerances.capTravelClearanceMm.toFixed(2)} mm`);
@@ -234,6 +208,7 @@ export async function exportClickerZipPack(
   tolerances: SwitchTolerances,
 ): Promise<Blob> {
   const safeName = sanitizeFilename(projectName);
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
 
   const baseStl = exportGeometryToBinarySTL(

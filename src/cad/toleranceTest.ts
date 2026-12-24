@@ -1,183 +1,149 @@
 import * as THREE from 'three';
 import { DEFAULT_TOLERANCES, type SwitchTolerances } from '../types/clicker';
-import { csgSubtract, mergeGeometriesClean, normalizeGeometryForCSG } from './csgOps';
+import { csgSubtract, geometryFromPositions, mergeGeometriesClean, normalizeGeometryForCSG } from './csgOps';
+import { TriangleSink, roundedRectLoop } from './loopMesh';
 import {
-  BASE_FLOOR_THICKNESS_MM,
   SWITCH_CHAMBER_EXTRA_MM,
   createMxStemPostGeometry,
   createRoundedRectShape,
   extrudeShapeZ,
+  getStemWallMm,
 } from './mxGeometry';
+import { computeMeshVolumeMm3 } from './geometryOps';
+import { estimateMinutesK1Max } from './printMetrics';
 
 export interface ToleranceTestPack {
   baseTestGeometry: THREE.BufferGeometry;
   stemTestGeometry: THREE.BufferGeometry;
   combinedGeometry: THREE.BufferGeometry;
+  estimatedMinutesK1Max: number;
   summary: string;
 }
 
-const SOCKET_TEST_SIZES_MM = [14.0, 14.15, 14.3] as const;
-const STEM_CROSS_TEST_WIDTHS_MM = [1.25, 1.35, 1.45] as const;
+export const SOCKET_TEST_SIZES_MM = [14.0, 14.15, 14.3] as const;
+/** Ranuras `+` con el poste de Ø5.6 y una cuarta con poste reforzado, que da ≥ 0.85 mm de pared. */
+export const STEM_TEST_VARIANTS = [
+  { crossWidthMm: 1.25, postDiameterMm: 5.6 },
+  { crossWidthMm: 1.35, postDiameterMm: 5.6 },
+  { crossWidthMm: 1.45, postDiameterMm: 5.6 },
+  { crossWidthMm: 1.35, postDiameterMm: 6.1 },
+] as const;
 
-function createMarkerBars(count: number, centerX: number, centerY: number, baseZ: number): THREE.BufferGeometry {
-  const barW = 1.0;
-  const barD = 2.6;
-  const barH = 0.65;
+const PLATE_W = 62;
+const PLATE_D = 22;
+const SOCKET_SPACING = 20;
+/** Alto bajo el labio: deja enganchar las pestañas. El cuerpo y los pines asoman por debajo. */
+const SOCKET_CHAMBER_MM = 1.2;
+
+function createMarkerBars(count: number, centerX: number, centerY: number, baseZ: number): THREE.BufferGeometry[] {
+  const barH = 0.6;
+  const overlap = 0.15;
   const gap = 1.8;
-  const totalW = count * barW + (count - 1) * (gap - barW);
-  const startX = centerX - totalW / 2 + barW / 2;
+  return Array.from({ length: count }, (_, i) => {
+    const bar = new THREE.BoxGeometry(1.0, 2.6, barH + overlap);
+    bar.translate(centerX + (i - (count - 1) / 2) * gap, centerY, baseZ + (barH - overlap) / 2);
+    return bar;
+  });
+}
 
-  const bars: THREE.BufferGeometry[] = [];
-  for (let i = 0; i < count; i++) {
-    const bar = new THREE.BoxGeometry(barW, barD, barH + 0.15);
-    bar.translate(startX + i * gap, centerY, baseZ + (barH - 0.15) / 2);
-    bars.push(normalizeGeometryForCSG(bar));
-    bar.dispose();
-  }
+/** Cortador pasante: cámara abierta por abajo y ventana del socket sobre el labio. */
+function createOpenSocketCutter(socketMm: number, cx: number, cy: number, lipZ: number, topZ: number): THREE.BufferGeometry {
+  const chamber = roundedRectLoop(socketMm + SWITCH_CHAMBER_EXTRA_MM, socketMm + SWITCH_CHAMBER_EXTRA_MM, 0.6);
+  const socket = roundedRectLoop(socketMm, socketMm, 0.25);
+  const sink = new TriangleSink();
+  sink.flat([chamber], -1, false);
+  sink.wall(chamber, -1, chamber, lipZ, 'out');
+  sink.flat([chamber, socket], lipZ, true);
+  sink.wall(socket, lipZ, socket, topZ + 1, 'out');
+  sink.flat([socket], topZ + 1, true);
+  return geometryFromPositions(sink.toPositions()).translate(cx, cy, 0);
+}
 
-  const merged = mergeGeometriesClean(bars);
-  for (const bar of bars) bar.dispose();
+function mergeAndDispose(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const merged = mergeGeometriesClean(parts);
+  for (const p of parts) p.dispose();
   return merged;
 }
 
-function createOffsetBoxZ(
-  centerX: number,
-  centerY: number,
-  width: number,
-  depth: number,
-  zMin: number,
-  zMax: number,
-): THREE.BufferGeometry {
-  const h = Math.max(0.05, zMax - zMin);
-  const box = new THREE.BoxGeometry(width, depth, h);
-  box.translate(centerX, centerY, zMin + h / 2);
-  const norm = normalizeGeometryForCSG(box);
-  box.dispose();
-  return norm;
-}
-
 /**
- * Genera en 1 clic una placa rápida de calibración (~8 min en Creality K1 Max):
- * - 3 sockets MX reales (14.00, 14.15, 14.30 mm) con labio de 1.5 mm, cámara inferior y marcas (1, 2, 3 barras).
- * - 3 crucetas (+) (1.25, 1.35, 1.45 mm de ancho) con marcas (1, 2, 3 barras).
+ * Placa rápida de calibración para el primer switch y la primera bobina:
+ * - 3 sockets con el labio real y abiertos por debajo: se prueban con la pieza en la mano. Un
+ *   fondo cerrado a 6.7 mm no dejaba enganchar el switch, que necesita 8.3 mm bajo la placa.
+ * - 4 crucetas `+` idénticas a las de la tapa.
  * - `combinedGeometry`: ambas piezas lado a lado apoyadas en Z = 0.
  */
 export function buildToleranceTestPack(tolerances: SwitchTolerances = DEFAULT_TOLERANCES): ToleranceTestPack {
   const plateThicknessMm = Math.max(1.2, tolerances.plateThicknessMm);
-  // Cámara compacta suficiente para enganchar pestañas reales del switch MX manteniendo ~8 min de impresión
-  const testChamberDepthMm = Math.min(Math.max(4.5, tolerances.innerCavityDepthMm), 5.2);
-  const baseHeightMm = BASE_FLOOR_THICKNESS_MM + testChamberDepthMm + plateThicknessMm;
-  const chamberTopZ = BASE_FLOOR_THICKNESS_MM + testChamberDepthMm;
+  const baseHeightMm = SOCKET_CHAMBER_MM + plateThicknessMm;
 
-  const spacingX = 20.0;
-  const plateW = 64.0;
-  const plateD = 24.0;
-  const baseShape = createRoundedRectShape(plateW, plateD, 3.0);
-  let baseSolid = extrudeShapeZ(baseShape, baseHeightMm, 0, {
+  const baseSolid = extrudeShapeZ(createRoundedRectShape(PLATE_W, PLATE_D, 3.0), baseHeightMm, 0, {
     enabled: true,
     thickness: 0.35,
     size: 0.3,
     segments: 2,
   });
-
-  const cutouts: THREE.BufferGeometry[] = [];
-  const baseMarkers: THREE.BufferGeometry[] = [];
-
-  SOCKET_TEST_SIZES_MM.forEach((socketSize, idx) => {
-    const cx = (idx - 1) * spacingX;
-    const cy = 1.6;
-    const chamberSize = socketSize + SWITCH_CHAMBER_EXTRA_MM;
-
-    const lower = createOffsetBoxZ(cx, cy, chamberSize, chamberSize, BASE_FLOOR_THICKNESS_MM, chamberTopZ);
-    const upper = createOffsetBoxZ(cx, cy, socketSize, socketSize, chamberTopZ - 0.05, baseHeightMm + 2.0);
-    cutouts.push(lower, upper);
-
-    baseMarkers.push(createMarkerBars(idx + 1, cx, -plateD / 2 + 3.0, baseHeightMm));
-  });
-
-  const allCutouts = mergeGeometriesClean(cutouts);
-  for (const c of cutouts) c.dispose();
-
-  const carvedBase = csgSubtract(baseSolid, allCutouts);
+  const cutters = mergeAndDispose(
+    SOCKET_TEST_SIZES_MM.map((size, i) =>
+      createOpenSocketCutter(size, (i - 1) * SOCKET_SPACING, 1.8, SOCKET_CHAMBER_MM, baseHeightMm),
+    ),
+  );
+  const carvedBase = csgSubtract(baseSolid, cutters);
   baseSolid.dispose();
-  allCutouts.dispose();
+  cutters.dispose();
+  const baseTestGeometry = mergeAndDispose([
+    carvedBase,
+    ...SOCKET_TEST_SIZES_MM.flatMap((_, i) =>
+      createMarkerBars(i + 1, (i - 1) * SOCKET_SPACING, -PLATE_D / 2 + 2.0, baseHeightMm),
+    ),
+  ]);
 
-  const allBaseMarkers = mergeGeometriesClean(baseMarkers);
-  for (const m of baseMarkers) m.dispose();
-
-  const baseTestGeometry = mergeGeometriesClean([carvedBase, allBaseMarkers]);
-  carvedBase.dispose();
-  allBaseMarkers.dispose();
-
-  // Segunda pieza: placa con 3 crucetas (+) de prueba
-  const stemSpacingX = 14.0;
-  const stemPlateW = 46.0;
-  const stemPlateD = 18.0;
-  const stemFloorMm = 2.0;
+  // Segunda pieza: crucetas con la ranura hacia arriba para probarlas sin despegar la placa
+  const stemPlateW = 54.0;
+  const stemPlateD = 14.0;
+  const stemFloorMm = 1.2;
   const stemRoofZ = Math.max(tolerances.stemDepthMm + 1.0, 5.2);
-
-  const stemPlateShape = createRoundedRectShape(stemPlateW, stemPlateD, 2.5);
   const stemParts: THREE.BufferGeometry[] = [
-    extrudeShapeZ(stemPlateShape, stemFloorMm, 0, {
+    extrudeShapeZ(createRoundedRectShape(stemPlateW, stemPlateD, 2.5), stemFloorMm, 0, {
       enabled: true,
       thickness: 0.3,
       size: 0.25,
       segments: 2,
     }),
   ];
-
-  STEM_CROSS_TEST_WIDTHS_MM.forEach((crossWidth, idx) => {
-    const cx = (idx - 1) * stemSpacingX;
-    const cy = 2.0;
-
-    // Orientamos el vástago boca arriba apoyado en Z = stemFloorMm (solapado 0.2 mm hacia abajo)
-    const testTol: SwitchTolerances = {
-      ...tolerances,
-      stemCrossWidthMm: crossWidth,
-    };
-    const rawStem = createMxStemPostGeometry(testTol, { roofZ: stemRoofZ });
-    // Invertimos en X para que la entrada de la cruz (+) quede accesible desde arriba en la placa de prueba
-    rawStem.rotateX(Math.PI);
-    rawStem.translate(cx, cy, stemFloorMm + stemRoofZ + 0.15);
-    stemParts.push(rawStem);
-
-    stemParts.push(createMarkerBars(idx + 1, cx, -stemPlateD / 2 + 2.8, stemFloorMm));
+  const variants = STEM_TEST_VARIANTS.map((v) => ({
+    ...v,
+    tolerances: { ...tolerances, stemCrossWidthMm: v.crossWidthMm, stemOuterDiameterMm: v.postDiameterMm },
+  }));
+  variants.forEach((variant, i) => {
+    const cx = (i - (variants.length - 1) / 2) * 13.0;
+    const post = createMxStemPostGeometry(variant.tolerances, { roofZ: stemRoofZ });
+    post.rotateX(Math.PI);
+    post.translate(cx, 1.6, stemFloorMm + stemRoofZ);
+    stemParts.push(post, ...createMarkerBars(i + 1, cx, -stemPlateD / 2 + 2.2, stemFloorMm));
   });
+  const stemTestGeometry = mergeAndDispose(stemParts);
 
-  const stemTestGeometry = mergeGeometriesClean(stemParts);
-  for (const p of stemParts) p.dispose();
+  // Lado a lado sobre Z = 0 (placa base atrás, crucetas adelante)
+  const combinedGeometry = mergeAndDispose([
+    baseTestGeometry.clone().translate(0, 13.0, 0),
+    stemTestGeometry.clone().translate(0, -14.0, 0),
+  ]);
 
-  // Asegurar que ambas geometrías apoyen planas en Z = 0
-  baseTestGeometry.computeBoundingBox();
-  if (baseTestGeometry.boundingBox && Math.abs(baseTestGeometry.boundingBox.min.z) > 1e-5) {
-    baseTestGeometry.translate(0, 0, -baseTestGeometry.boundingBox.min.z);
-  }
-  stemTestGeometry.computeBoundingBox();
-  if (stemTestGeometry.boundingBox && Math.abs(stemTestGeometry.boundingBox.min.z) > 1e-5) {
-    stemTestGeometry.translate(0, 0, -stemTestGeometry.boundingBox.min.z);
-  }
-
-  // Combinar lado a lado sobre Z = 0 (placa base atrás, placa crucetas adelante)
-  const baseForCombined = baseTestGeometry.clone();
-  const stemForCombined = stemTestGeometry.clone();
-  baseForCombined.translate(0, 13.0, 0);
-  stemForCombined.translate(0, -14.0, 0);
-
-  const combinedGeometry = mergeGeometriesClean([baseForCombined, stemForCombined]);
-  baseForCombined.dispose();
-  stemForCombined.dispose();
-
+  const volumeCm3 = computeMeshVolumeMm3(combinedGeometry) / 1000;
+  const estimatedMinutesK1Max = estimateMinutesK1Max(volumeCm3, 0.45);
   const summary = [
-    'Test rápido de tolerancia MX (~8 min en Creality K1 Max, capa 0.2 mm, PLA sin soportes):',
+    `Test rápido de tolerancia MX (~${estimatedMinutesK1Max} min en Creality K1 Max, capa 0.2 mm, PLA sin soportes):`,
     `• Sockets con labio de ${plateThicknessMm.toFixed(2)} mm: 1 barra = 14.00 mm · 2 barras = 14.15 mm · 3 barras = 14.30 mm`,
     '• Crucetas (+): 1 barra = 1.25 mm · 2 barras = 1.35 mm · 3 barras = 1.45 mm',
-    '• Prueba tu switch azul Temu en cada posición y guarda el valor que ajuste firme sin holgura.',
+    `• 4 barras = 1.35 mm con poste Ø6.1 (pared de ${getStemWallMm(variants[3].tolerances).toFixed(2)} mm): si entra en la carcasa de tu switch sin rozar, usa Ø6.1, es más resistente.`,
+    '• Prueba tu switch en cada posición y guarda el valor que ajuste firme sin holgura.',
   ].join('\n');
 
   return {
     baseTestGeometry: normalizeGeometryForCSG(baseTestGeometry),
     stemTestGeometry: normalizeGeometryForCSG(stemTestGeometry),
     combinedGeometry,
+    estimatedMinutesK1Max,
     summary,
   };
 }

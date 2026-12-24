@@ -8,7 +8,9 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { TEMPLATE_CATALOG } from '../generators/templates';
+import { MAX_CLICK_GAP_MM, MIN_CLICK_GAP_MM } from '../cad/mxLayout';
+import { TOLERANCE_TEST_MINUTES } from '../cad/printMetrics';
+import { TEMPLATE_CATALOG, filterInitials } from '../generators/templateCatalog';
 import type {
   ClickerMode,
   Image25DConfig,
@@ -373,13 +375,9 @@ export function Sidebar({
                             maxLength={3}
                             value={templateConfig.initialsText}
                             onChange={(e) => {
-                              const sanitized = e.target.value
-                                .toUpperCase()
-                                .replace(/[^A-Z0-9]/g, '')
-                                .slice(0, 3);
                               onTemplateConfigChange({
                                 ...templateConfig,
-                                initialsText: sanitized,
+                                initialsText: filterInitials(e.target.value),
                               });
                             }}
                             placeholder="MX"
@@ -816,29 +814,42 @@ export function Sidebar({
                         />
                       </div>
 
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-zinc-400">Gap en reposo</span>
-                          <span className="font-mono text-[#F4F4F5] tabular-nums">
-                            {meshConfig.clickGapMm.toFixed(1)} mm
-                          </span>
+                      {/* En modo compacto la separación es fija: la carcasa del switch queda a la vista */}
+                      {meshConfig.switchStyle === 'hidden' && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-zinc-400">Gap en reposo</span>
+                            <span className="font-mono text-[#F4F4F5] tabular-nums">
+                              {meshConfig.clickGapMm.toFixed(1)} mm
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            className="cf-slider"
+                            data-testid="click-gap-slider"
+                            style={sliderPctStyle(
+                              meshConfig.clickGapMm,
+                              MIN_CLICK_GAP_MM,
+                              MAX_CLICK_GAP_MM
+                            )}
+                            min={MIN_CLICK_GAP_MM}
+                            max={MAX_CLICK_GAP_MM}
+                            step={0.1}
+                            value={meshConfig.clickGapMm}
+                            onPointerDown={onMeshSliderStart}
+                            onTouchStart={onMeshSliderStart}
+                            onPointerUp={onMeshSliderCommit}
+                            onTouchEnd={onMeshSliderCommit}
+                            onKeyUp={onMeshSliderCommit}
+                            onChange={(e) =>
+                              onMeshConfigChange({
+                                ...meshConfig,
+                                clickGapMm: parseFloat(e.target.value),
+                              })
+                            }
+                          />
                         </div>
-                        <input
-                          type="range"
-                          className="cf-slider"
-                          style={sliderPctStyle(meshConfig.clickGapMm, 2.5, 5.0)}
-                          min={2.5}
-                          max={5.0}
-                          step={0.1}
-                          value={meshConfig.clickGapMm}
-                          onChange={(e) =>
-                            onMeshConfigChange({
-                              ...meshConfig,
-                              clickGapMm: parseFloat(e.target.value),
-                            })
-                          }
-                        />
-                      </div>
+                      )}
                     </div>
                   )}
 
@@ -905,7 +916,9 @@ export function Sidebar({
                               : 'text-[#FF5C28]'
                           }
                         >
-                          {meshSummary.meetsSwitchRequirements ? '✓ Cubre MX' : '⚠ Ajustado'}
+                          {meshSummary.meetsSwitchRequirements
+                            ? '✓ Cubre MX'
+                            : `⚠ Pared ${meshSummary.minWallMm.toFixed(1)} mm`}
                         </span>
                       </div>
                     )}
@@ -1589,7 +1602,7 @@ export function Sidebar({
                   className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.07] hover:text-[#F4F4F5] cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5 text-[#FF5C28]" />
-                  Test de Tolerancia (8 min)
+                  Test de Tolerancia (~{TOLERANCE_TEST_MINUTES} min)
                 </button>
               </div>
             </div>

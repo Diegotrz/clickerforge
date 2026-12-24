@@ -1,180 +1,30 @@
 import * as THREE from 'three';
-import type {
-  ClickerBuildResult,
-  ColorLayerSpec,
-  KeyringConfig,
-  SwitchTolerances,
-  TemplateConfig,
-  TemplateId,
-} from '../types/clicker';
+import type { ClickerBuildResult, KeyringConfig, SwitchTolerances, TemplateConfig } from '../types/clicker';
+import { computeColorLayers, snapToLayers, snapUpToLayers, type ColorBand } from '../cad/colorLayers';
+import { mergeGeometriesClean, validateGeometry } from '../cad/geometryOps';
+import { sectionWallMm } from '../cad/figureSource';
 import {
-  mergeGeometriesClean,
-  validateGeometry,
-} from '../cad/csgOps';
-import {
+  CAP_POCKET_RIM_MM,
   SWITCH_CHAMBER_EXTRA_MM,
+  TARGET_WALL_MM,
   attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
+  createCapCavity,
   createRoundedRectShape,
   extrudeShapeZ,
   getBaseHeightMm,
   getCapBaseHeightMm,
+  getMinimumFootprintMm,
+  type KeyringAnchors,
 } from '../cad/mxGeometry';
-import { estimatePrintMetrics } from '../cad/stlExporter';
+import { estimatePrintMetrics } from '../cad/printMetrics';
+import { sanitizeInitials } from './templateCatalog';
 
-export interface TemplateMeta {
-  id: TemplateId;
-  name: string;
-  description: string;
-  defaultColors: {
-    base: string;
-    primary: string;
-    accent: string;
-    detail: string;
-  };
-  defaultScaleMm: number;
-}
-
-export const TEMPLATE_CATALOG: TemplateMeta[] = [
-  {
-    id: 'kawaii-paw',
-    name: 'Patita Kawaii',
-    description: 'Silueta de patita con almohadillas en relieve de 2 colores.',
-    defaultColors: {
-      base: '#f1f5f9',
-      primary: '#ffffff',
-      accent: '#f472b6',
-      detail: '#fbcfe8',
-    },
-    defaultScaleMm: 34,
-  },
-  {
-    id: 'retro-controller',
-    name: 'Control Retro',
-    description: 'Mini mando clásico con cruceta y botones A/B en relieve.',
-    defaultColors: {
-      base: '#334155',
-      primary: '#cbd5e1',
-      accent: '#1e293b',
-      detail: '#ef4444',
-    },
-    defaultScaleMm: 38,
-  },
-  {
-    id: 'soft-heart',
-    name: 'Corazón Suave',
-    description: 'Corazón redondeado con borde perimetral y brillo en relieve.',
-    defaultColors: {
-      base: '#881337',
-      primary: '#e11d48',
-      accent: '#fda4af',
-      detail: '#fff1f2',
-    },
-    defaultScaleMm: 34,
-  },
-  {
-    id: 'bicolor-capsule',
-    name: 'Cápsula Bicolor',
-    description: 'Esfera estilo cápsula con aro central y botón elevado.',
-    defaultColors: {
-      base: '#1e293b',
-      primary: '#f8fafc',
-      accent: '#0f172a',
-      detail: '#ef4444',
-    },
-    defaultScaleMm: 33,
-  },
-  {
-    id: 'mushroom',
-    name: 'Honguito',
-    description: 'Hongo tierno con sombrero contrastante y puntitos en relieve.',
-    defaultColors: {
-      base: '#78350f',
-      primary: '#fef3c7',
-      accent: '#dc2626',
-      detail: '#ffffff',
-    },
-    defaultScaleMm: 34,
-  },
-  {
-    id: 'custom-initials',
-    name: 'Iniciales / Texto',
-    description: '1–3 caracteres gruesos procedurales sobre insignia o escudo.',
-    defaultColors: {
-      base: '#0f172a',
-      primary: '#1e293b',
-      accent: '#38bdf8',
-      detail: '#f8fafc',
-    },
-    defaultScaleMm: 34,
-  },
-  {
-    id: 'frosted-donut',
-    name: 'Dona Glaseada',
-    description: 'Dona con glaseado ondulado y chispas de colores en relieve.',
-    defaultColors: {
-      base: '#92400e',
-      primary: '#d97706',
-      accent: '#ec4899',
-      detail: '#fde047',
-    },
-    defaultScaleMm: 34,
-  },
-  {
-    id: 'classic-keycap',
-    name: 'Tecla Clásica',
-    description: 'Perfil esculpido limpio tipo keycap mecánico de escritorio.',
-    defaultColors: {
-      base: '#1e293b',
-      primary: '#334155',
-      accent: '#0ea5e9',
-      detail: '#e0f2fe',
-    },
-    defaultScaleMm: 28,
-  },
-];
+export { TEMPLATE_CATALOG, sanitizeInitials, type TemplateMeta } from './templateCatalog';
+export { computeColorLayers } from '../cad/colorLayers';
 
 const RELIEF_OVERLAP_MM = 0.15;
-
-function roundMm(value: number): number {
-  return Math.round(value * 1000) / 1000;
-}
-
-/**
- * Calcula las bandas de color y el número de capa exacto de pausa M600 para OrcaSlicer.
- */
-export function computeColorLayers(
-  bands: Array<{ label: string; colorHex: string; heightMm: number }>,
-  layerHeightMm: number,
-  startZ = 0
-): ColorLayerSpec[] {
-  const safeLayerHeight = Math.max(0.05, layerHeightMm || 0.2);
-  let cursorZ = roundMm(startZ);
-  const layers: ColorLayerSpec[] = [];
-
-  for (const band of bands) {
-    if (band.heightMm <= 0.0005) continue;
-    const zStartMm = roundMm(cursorZ);
-    const zEndMm = roundMm(cursorZ + band.heightMm);
-    const pauseLayerNumber = Math.max(1, Math.round(zStartMm / safeLayerHeight));
-    layers.push({
-      layerIndex: layers.length,
-      label: band.label,
-      colorHex: band.colorHex,
-      zStartMm,
-      zEndMm,
-      pauseLayerNumber,
-    });
-    cursorZ = zEndMm;
-  }
-
-  return layers;
-}
-
-function getMinimumFootprintMm(tolerances: SwitchTolerances): number {
-  return tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM + 4.4;
-}
 
 function createCircleShape(cx: number, cy: number, radius: number): THREE.Shape {
   const shape = new THREE.Shape();
@@ -266,6 +116,61 @@ function createHeartShape(scale: number, yOffset = 0): THREE.Shape {
   return shape;
 }
 
+/** Pared (mm) entre el contorno y un cuadrado centrado de semilado `half`; 0 si asoma. */
+function outlineWallMm(shape: THREE.Shape, half: number): number {
+  const pts = shape.getPoints(24);
+  const segs = new Float32Array(pts.length * 4);
+  pts.forEach((p, i) => {
+    const q = pts[(i + 1) % pts.length];
+    segs.set([p.x, p.y, q.x, q.y], i * 4);
+  });
+  // `sectionWallMm` espera el sólido a la izquierda (antihorario)
+  if (THREE.ShapeUtils.isClockWise(pts)) {
+    for (let i = 0; i < segs.length; i += 4) segs.set([segs[i + 2], segs[i + 3], segs[i], segs[i + 1]], i);
+  }
+  return sectionWallMm(segs, 0, 0, 1, half, 30);
+}
+
+/** Altura (fracción del tamaño) del centro del mayor cuadrado inscrito en el corazón. */
+const HEART_CENTER_Y = (() => {
+  let best = 0;
+  let bestWall = -1;
+  for (let y = -0.2; y <= 0.2; y += 0.005) {
+    const wall = outlineWallMm(createHeartShape(100, -y * 100), 24);
+    if (wall > bestWall) {
+      bestWall = wall;
+      best = y;
+    }
+  }
+  return best;
+})();
+
+/** Corazón con el switch en su zona más ancha, no en el centro de su caja envolvente. */
+function createCenteredHeart(scale: number, center = scale): THREE.Shape {
+  return createHeartShape(scale, -HEART_CENTER_Y * center);
+}
+
+/** Menor tamaño ≥ `from` cuyo contorno deja la pared objetivo alrededor del switch. */
+function growToFit(
+  from: number,
+  tolerances: SwitchTolerances,
+  outline: (size: number) => { base: THREE.Shape; cap: THREE.Shape },
+): number {
+  const baseHalf = (tolerances.socketSizeMm + SWITCH_CHAMBER_EXTRA_MM) / 2;
+  let size = from;
+  for (let i = 0; i < 80; i++) {
+    const { base, cap } = outline(size);
+    if (
+      outlineWallMm(base, baseHalf) >= TARGET_WALL_MM &&
+      outlineWallMm(cap, CAP_POCKET_RIM_MM / 2) >= TARGET_WALL_MM
+    ) {
+      break;
+    }
+    size += 0.5;
+  }
+  return size;
+}
+
 function createShieldShape(width: number, height: number): THREE.Shape {
   const hw = width / 2;
   const hh = height / 2;
@@ -347,7 +252,8 @@ function extrudeRelief(
  */
 type StrokeSegment = [number, number, number, number];
 
-const VECTOR_FONT: Record<string, StrokeSegment[]> = {
+/** Un glifo por cada carácter de `INITIALS_CHARSET`. */
+export const VECTOR_FONT: Record<string, StrokeSegment[]> = {
   A: [[0.08, 0.05, 0.5, 0.95], [0.92, 0.05, 0.5, 0.95], [0.22, 0.36, 0.78, 0.36]],
   B: [
     [0.14, 0.05, 0.14, 0.95],
@@ -620,25 +526,38 @@ const VECTOR_FONT: Record<string, StrokeSegment[]> = {
     [0.68, 0.05, 0.36, 0.05],
     [0.36, 0.05, 0.20, 0.14],
   ],
+  'Ñ': [
+    [0.14, 0.05, 0.14, 0.74],
+    [0.14, 0.74, 0.86, 0.05],
+    [0.86, 0.05, 0.86, 0.74],
+    [0.26, 0.96, 0.74, 0.96],
+  ],
+  '&': [
+    [0.88, 0.05, 0.30, 0.74],
+    [0.30, 0.74, 0.44, 0.95],
+    [0.44, 0.95, 0.62, 0.80],
+    [0.62, 0.80, 0.16, 0.36],
+    [0.16, 0.36, 0.16, 0.18],
+    [0.16, 0.18, 0.36, 0.05],
+    [0.36, 0.05, 0.56, 0.08],
+    [0.56, 0.08, 0.88, 0.40],
+  ],
+  '?': [
+    [0.18, 0.80, 0.36, 0.95],
+    [0.36, 0.95, 0.66, 0.95],
+    [0.66, 0.95, 0.82, 0.78],
+    [0.82, 0.78, 0.50, 0.50],
+    [0.50, 0.50, 0.50, 0.36],
+    [0.50, 0.10, 0.50, 0.10],
+  ],
   '-': [[0.20, 0.50, 0.80, 0.50]],
   '+': [[0.20, 0.50, 0.80, 0.50], [0.50, 0.22, 0.50, 0.78]],
   '.': [[0.50, 0.12, 0.50, 0.12]],
   '!': [[0.50, 0.95, 0.50, 0.34], [0.50, 0.12, 0.50, 0.12]],
 };
 
-function buildInitialsGeometry(
-  rawText: string,
-  maxWidth: number,
-  maxHeight: number,
-  zBottomMm: number,
-  heightMm: number,
-  yCenter = 0
-): THREE.BufferGeometry[] {
-  const cleaned = (rawText || 'CF')
-    .toUpperCase()
-    .replace(/[^A-Z0-9\-+.!]/g, '')
-    .slice(0, 3);
-  const chars = (cleaned.length > 0 ? cleaned : 'A').split('');
+function buildInitialsShapes(text: string, maxWidth: number, maxHeight: number, yCenter = 0): THREE.Shape[] {
+  const chars = Array.from(text);
   const count = chars.length;
 
   const glyphAspect = 0.72;
@@ -650,25 +569,25 @@ function buildInitialsGeometry(
   const totalWidth = count * glyphWidth + (count - 1) * gap;
   const strokeRadius = Math.max(0.55, Math.min(1.5, glyphWidth * 0.15));
 
-  const parts: THREE.BufferGeometry[] = [];
+  const parts: THREE.Shape[] = [];
   const startX = -totalWidth / 2;
   const startY = yCenter - glyphHeight / 2;
 
   for (let i = 0; i < count; i++) {
     const ch = chars[i];
-    const strokes = VECTOR_FONT[ch] ?? VECTOR_FONT.A;
+    const strokes = VECTOR_FONT[ch];
     const gx = startX + i * (glyphWidth + gap);
 
-    for (const [x0, y0, x1, y1] of strokes) {
-      const cap = createCapsuleShape(
+    // Radios casi iguales pero distintos: dos trazos que comparten punta no duplican aristas
+    for (const [k, [x0, y0, x1, y1]] of strokes.entries()) {
+      parts.push(createCapsuleShape(
         gx + x0 * glyphWidth,
         startY + y0 * glyphHeight,
         gx + x1 * glyphWidth,
         startY + y1 * glyphHeight,
-        strokeRadius,
-        8
-      );
-      parts.push(extrudeRelief(cap, zBottomMm, heightMm, 0.05));
+        strokeRadius * (1 + 0.004 * k),
+        8,
+      ));
     }
   }
 
@@ -696,16 +615,25 @@ export function buildTemplateClicker(
     scale = minFootprint + 2;
   }
 
+  // Los cambios de color caen en capas completas: la pausa M600 separa los tonos limpiamente
+  const layerH = tolerances.layerHeightMm;
   const baseHeightMm = getBaseHeightMm(tolerances);
-  const capBaseHeightMm = getCapBaseHeightMm(tolerances);
+  const capBaseHeightMm = snapUpToLayers(getCapBaseHeightMm(tolerances), layerH);
   const totalReliefMm = Math.max(0.6, Math.min(4.0, config.reliefHeightMm || 1.4));
-  const layer1Mm = roundMm(totalReliefMm * 0.55);
-  const layer2Mm = roundMm(totalReliefMm - layer1Mm);
+  const layer1Mm = snapToLayers(totalReliefMm * 0.55, layerH);
+  const layer2Mm = snapToLayers(totalReliefMm - layer1Mm, layerH);
 
   let outerBaseShape: THREE.Shape;
   let outerCapShape: THREE.Shape;
-  let capExtras: THREE.BufferGeometry[] = [];
-  let bandSpecs: Array<{ label: string; colorHex: string; heightMm: number }> = [];
+  const capExtras: THREE.BufferGeometry[] = [];
+  let bandSpecs: ColorBand[] = [];
+  /** Detalle del color superior con su columna de apoyo: sin ella quedaría impreso en el aire. */
+  const addDetail = (shape: THREE.Shape, bevelSize: number, heightMm = layer2Mm): void => {
+    capExtras.push(
+      extrudeRelief(shape, capBaseHeightMm, layer1Mm, 0),
+      extrudeRelief(shape, capBaseHeightMm + layer1Mm, heightMm, bevelSize),
+    );
+  };
 
   switch (config.templateId) {
     case 'kawaii-paw': {
@@ -731,29 +659,15 @@ export function buildTemplateClicker(
       }
 
       // Layer 2: inner bright highlight pads on top of each pad
-      capExtras.push(
-        extrudeRelief(
-          createEllipseShape(0, -s * 0.15, s * 0.135, s * 0.098, 0),
-          capBaseHeightMm + layer1Mm,
-          layer2Mm,
-          0.08
-        )
-      );
+      addDetail(createEllipseShape(0, -s * 0.15, s * 0.135, s * 0.098, 0), 0.08);
       for (const [cx, cy, rx, ry, rot] of toePositions) {
-        capExtras.push(
-          extrudeRelief(
-            createEllipseShape(cx, cy, rx * 0.52, ry * 0.52, rot),
-            capBaseHeightMm + layer1Mm,
-            layer2Mm,
-            0.06
-          )
-        );
+        addDetail(createEllipseShape(cx, cy, rx * 0.52, ry * 0.52, rot), 0.06);
       }
 
       bandSpecs = [
-        { label: 'Cuerpo de Patita', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Almohadillas', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Brillo Interior', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Cuerpo de Patita', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Almohadillas', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Brillo Interior', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
@@ -801,58 +715,41 @@ export function buildTemplateClicker(
 
       // Layer 2: A & B raised buttons + D-pad center nub
       const btnR = Math.max(1.7, h * 0.105);
-      capExtras.push(
-        extrudeRelief(
-          createCircleShape(w * 0.21, -h * 0.06, btnR),
-          capBaseHeightMm + layer1Mm,
-          layer2Mm,
-          0.08
-        ),
-        extrudeRelief(
-          createCircleShape(w * 0.31, h * 0.07, btnR),
-          capBaseHeightMm + layer1Mm,
-          layer2Mm,
-          0.08
-        ),
-        extrudeRelief(
-          createCircleShape(dpadX, 0, dpadW * 0.35),
-          capBaseHeightMm + layer1Mm,
-          layer2Mm,
-          0.04
-        )
-      );
+      addDetail(createCircleShape(w * 0.21, -h * 0.06, btnR), 0.08);
+      addDetail(createCircleShape(w * 0.31, h * 0.07, btnR), 0.08);
+      addDetail(createCircleShape(dpadX, 0, dpadW * 0.35), 0.04);
 
       bandSpecs = [
-        { label: 'Carcasa Control', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Cruceta y Base Botones', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Botones A / B', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Carcasa Control', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Cruceta y Base Botones', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Botones A / B', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
 
     case 'soft-heart': {
-      const s = Math.max(scale * 1.12, minFootprint + 11);
-      outerBaseShape = createHeartShape(s);
-      outerCapShape = createHeartShape(s * 0.96);
+      const s = growToFit(Math.max(scale * 1.12, minFootprint + 11), tolerances, (size) => ({
+        base: createCenteredHeart(size),
+        cap: createCenteredHeart(size * 0.96, size),
+      }));
+      outerBaseShape = createCenteredHeart(s);
+      outerCapShape = createCenteredHeart(s * 0.96, s);
+      const cy = -HEART_CENTER_Y * s;
 
       // Layer 1: Raised heart border rim
-      const outerRim = createHeartShape(s * 0.90);
-      const innerRim = createHeartShape(s * 0.72);
+      const outerRim = createCenteredHeart(s * 0.90, s);
+      const innerRim = createCenteredHeart(s * 0.72, s);
       const frame = createHollowFrameShape(outerRim, innerRim);
       capExtras.push(extrudeRelief(frame, capBaseHeightMm, layer1Mm, 0.08));
 
       // Layer 2: Glossy top-left highlight curve + small sparkle dot
-      const shine = createCapsuleShape(-s * 0.26, s * 0.16, -s * 0.12, s * 0.26, Math.max(0.85, s * 0.045));
-      const dot = createCircleShape(-s * 0.31, s * 0.02, Math.max(0.75, s * 0.036));
-      capExtras.push(
-        extrudeRelief(shine, capBaseHeightMm + layer1Mm, layer2Mm, 0.06),
-        extrudeRelief(dot, capBaseHeightMm + layer1Mm, layer2Mm, 0.05)
-      );
+      addDetail(createCapsuleShape(-s * 0.26, cy + s * 0.16, -s * 0.12, cy + s * 0.26, Math.max(0.85, s * 0.045)), 0.06);
+      addDetail(createCircleShape(-s * 0.31, cy + s * 0.02, Math.max(0.75, s * 0.036)), 0.05);
 
       bandSpecs = [
-        { label: 'Corazón Base', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Borde en Relieve', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Brillo', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Corazón Base', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Borde en Relieve', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Brillo', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
@@ -884,15 +781,15 @@ export function buildTemplateClicker(
       topHalf.closePath();
 
       const centerButton = createCircleShape(0, 0, r * 0.21);
-      capExtras.push(
-        extrudeRelief(topHalf, capBaseHeightMm + layer1Mm, layer2Mm, 0.07),
-        extrudeRelief(centerButton, capBaseHeightMm + layer1Mm, layer2Mm * 1.25, 0.09)
-      );
+      addDetail(topHalf, 0.07);
+      // El botón sobresale una capa más que la cúpula; la banda de color termina con él
+      const buttonMm = snapToLayers(layer2Mm + layerH, layerH);
+      addDetail(centerButton, 0.09, buttonMm);
 
       bandSpecs = [
-        { label: 'Esfera Inferior', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Aro Central', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Cúpula y Botón', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Esfera Inferior', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Aro Central', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Cúpula y Botón', colorHex: config.detailColorHex, slot: 'detail', heightMm: buttonMm },
       ];
       break;
     }
@@ -928,23 +825,27 @@ export function buildTemplateClicker(
         [domeR * 0.26, domeY + domeR * 0.12, w * 0.064],
       ];
       for (const [sx, sy, sr] of spots) {
-        capExtras.push(
-          extrudeRelief(createCircleShape(sx, sy, sr), capBaseHeightMm + layer1Mm, layer2Mm, 0.07)
-        );
+        addDetail(createCircleShape(sx, sy, sr), 0.07);
       }
 
       bandSpecs = [
-        { label: 'Tallo', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Sombrero y Ojos', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Puntitos', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Tallo', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Sombrero y Ojos', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Puntitos', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
 
     case 'custom-initials': {
-      const w = Math.max(scale, minFootprint + 6);
-      const h = config.initialsShape === 'shield' ? w * 1.06 : w;
       const isShield = config.initialsShape === 'shield';
+      const minimumW = Math.max(scale, minFootprint + 6);
+      const w = isShield
+        ? growToFit(minimumW, tolerances, (size) => ({
+            base: createShieldShape(size, size * 1.06),
+            cap: createShieldShape(size * 0.96, size * 1.06 * 0.96),
+          }))
+        : minimumW;
+      const h = isShield ? w * 1.06 : w;
 
       outerBaseShape = isShield
         ? createShieldShape(w, h)
@@ -970,20 +871,15 @@ export function buildTemplateClicker(
       );
 
       // Layer 2: Embossed procedural vector initials (1-3 chars)
-      const textGeos = buildInitialsGeometry(
-        config.initialsText,
-        w * 0.62,
-        h * 0.44,
-        capBaseHeightMm + layer1Mm,
-        layer2Mm,
-        isShield ? h * 0.04 : 0
-      );
-      capExtras.push(...textGeos);
+      const text = sanitizeInitials(config.initialsText);
+      for (const stroke of buildInitialsShapes(text, w * 0.62, h * 0.44, isShield ? h * 0.04 : 0)) {
+        addDetail(stroke, 0.05);
+      }
 
       bandSpecs = [
-        { label: 'Placa Base', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Marco', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: `Texto (${(config.initialsText || 'CF').toUpperCase().slice(0, 3)})`, colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Placa Base', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Marco', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: `Texto (${text})`, colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
@@ -1017,15 +913,13 @@ export function buildTemplateClicker(
           Math.max(0.65, r * 0.042),
           6
         );
-        capExtras.push(
-          extrudeRelief(sprinkle, capBaseHeightMm + layer1Mm, layer2Mm, 0.05)
-        );
+        addDetail(sprinkle, 0.05);
       }
 
       bandSpecs = [
-        { label: 'Masa de Dona', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Glaseado', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Chispas', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Masa de Dona', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Glaseado', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Chispas', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
@@ -1051,15 +945,13 @@ export function buildTemplateClicker(
       // Layer 2: Crisp tactile homing bar + subtle center accent frame
       const homingBar = createCapsuleShape(-s * 0.14, -s * 0.16, s * 0.14, -s * 0.16, Math.max(0.65, s * 0.032), 6);
       const topAccent = createCircleShape(0, s * 0.10, s * 0.095);
-      capExtras.push(
-        extrudeRelief(homingBar, capBaseHeightMm + layer1Mm, layer2Mm, 0.05),
-        extrudeRelief(topAccent, capBaseHeightMm + layer1Mm, layer2Mm, 0.06)
-      );
+      addDetail(homingBar, 0.05);
+      addDetail(topAccent, 0.06);
 
       bandSpecs = [
-        { label: 'Cuerpo Keycap', colorHex: config.primaryCapColorHex, heightMm: capBaseHeightMm },
-        { label: 'Bisel Superior', colorHex: config.accentColorHex, heightMm: layer1Mm },
-        { label: 'Marca Táctil', colorHex: config.detailColorHex, heightMm: layer2Mm },
+        { label: 'Cuerpo Keycap', colorHex: config.primaryCapColorHex, slot: 'primary', heightMm: capBaseHeightMm },
+        { label: 'Bisel Superior', colorHex: config.accentColorHex, slot: 'accent', heightMm: layer1Mm },
+        { label: 'Marca Táctil', colorHex: config.detailColorHex, slot: 'detail', heightMm: layer2Mm },
       ];
       break;
     }
@@ -1072,7 +964,12 @@ export function buildTemplateClicker(
     size: 0.4,
     segments: 2,
   });
-  const baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring);
+  let keyringAnchors: KeyringAnchors | undefined;
+  const baseGeometry = buildMxBaseFromOuterSolid(outerBaseSolid, tolerances, keyring, {
+    onAnchors: (anchors) => {
+      keyringAnchors = anchors;
+    },
+  });
   outerBaseSolid.dispose();
 
   // Build Cap solid (flat at Z = 0, height = capBaseHeightMm) with MX cavity & cross stem
@@ -1086,13 +983,11 @@ export function buildTemplateClicker(
   outerCapSolid.dispose();
 
   // Combine cap body + layered reliefs cleanly (+ optional crown keyring)
-  const mergedCap =
-    capExtras.length > 0 ? mergeGeometriesClean([capBody, ...capExtras]) : capBody;
-  if (capExtras.length > 0) {
-    capBody.dispose();
-    for (const g of capExtras) g.dispose();
-  }
-  const capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring);
+  const mergedCap = mergeGeometriesClean([capBody, ...capExtras]);
+  capBody.dispose();
+  for (const g of capExtras) g.dispose();
+  const capBodyVertexCount = mergedCap.getAttribute('position').count;
+  const capGeometry = attachCrownKeyringIfNeeded(mergedCap, keyring, createCapCavity(tolerances));
 
   const baseCheck = validateGeometry(baseGeometry);
   const capCheck = validateGeometry(capGeometry);
@@ -1105,6 +1000,8 @@ export function buildTemplateClicker(
     baseGeometry,
     capGeometry,
     colorLayers,
+    keyringAnchors,
+    capBodyVertexCount,
     estimatedVolumeCm3: metrics.volumeCm3,
     estimatedGramsPLA: metrics.gramsPLA,
     warnings,

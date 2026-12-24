@@ -89,12 +89,36 @@ export interface ColorLayerSpec {
   zStartMm: number;
   zEndMm: number;
   pauseLayerNumber: number;
+  /** Control de color que manda en la banda; permite repintar sin recalcular la malla. */
+  slot?: ColorSlot;
 }
+
+export type ColorSlot =
+  | 'primary'
+  | 'accent'
+  | 'detail'
+  | 'mesh-base'
+  | 'mesh-cap'
+  | 'level-0'
+  | 'level-1'
+  | 'level-2'
+  | 'level-3';
+
+/**
+ * Pared medida en cada dirección de argolla, desde el eje del switch: `outer` es donde acaba el
+ * cuerpo y `inner` hasta dónde hay que entrar para tocarlo en todo el alto de la argolla.
+ */
+export type KeyringAnchors = Record<Exclude<KeyringPosition, 'crown'>, { inner: number; outer: number }>;
 
 export interface ClickerBuildResult {
   baseGeometry: THREE.BufferGeometry;
   capGeometry: THREE.BufferGeometry;
   colorLayers: ColorLayerSpec[];
+  keyringAnchors?: KeyringAnchors;
+  /** Hundimiento de la placa del switch bajo la cara superior de la base (0 = al ras). */
+  plateDepthMm?: number;
+  /** Vértices de la tapa sin la argolla de coronilla, que va al final del buffer. */
+  capBodyVertexCount?: number;
   estimatedVolumeCm3: number;
   estimatedGramsPLA: number;
   warnings: string[];
@@ -171,6 +195,8 @@ export interface MeshTransformSummary {
   sectionDepthMm: number;
   lowerHeightMm: number;
   upperHeightMm: number;
+  /** Pared más fina (mm) entre las cavidades del switch y el exterior de la figura. */
+  minWallMm: number;
   meetsSwitchRequirements: boolean;
   triangleCount: number;
 }

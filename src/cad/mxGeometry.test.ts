@@ -11,6 +11,7 @@ import {
   csgIntersect,
   csgSubtract,
   csgUnion,
+  geometryFromPositions,
   mergeGeometriesClean,
   normalizeGeometryForCSG,
   removeFloatingIslands,
@@ -20,27 +21,24 @@ import {
   BASE_FLOOR_THICKNESS_MM,
   CAP_ROOF_THICKNESS_MM,
   HIDDEN_BASE_FLOOR_MM,
-  HIDDEN_CAP_POCKET_DEPTH_MM,
-  HIDDEN_CAP_POCKET_SIZE_MM,
-  HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM,
-  HIDDEN_SWITCH_POCKET_DEPTH_MM,
   attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
-  buildMxHiddenCapFromOuterSolid,
-  buildMxSolidCapFromOuterSolid,
+  buildMxFigureCapFromOuterSolid,
   computeCrownKeyringTransform,
   createCrownKeyringGeometry,
   createKeyringGeometry,
-  createMxHiddenSocketCutoutGeometry,
-  createMxSocketCutoutGeometry,
+  createBaseCavity,
   createMxStemPostGeometry,
   createRoundedRectShape,
   extrudeShapeZ,
   getBaseHeightMm,
   getCapBaseHeightMm,
   getHiddenBaseHeightMm,
+  getHiddenPocketDepthMm,
+  getHiddenPocketSizeMm,
   sampleSurfaceZAtXY,
+  type KeyringAnchors,
 } from './mxGeometry';
 import {
   estimatePrintMetrics,
@@ -49,6 +47,13 @@ import {
   generateOrcaSlicerInstructions,
 } from './stlExporter';
 import { buildToleranceTestPack } from './toleranceTest';
+
+const BOX_ANCHORS: KeyringAnchors = {
+  right: { inner: 12, outer: 12 },
+  corner: { inner: 15.3, outer: 15.3 },
+  top: { inner: 12, outer: 12 },
+  left: { inner: 12, outer: 12 },
+};
 
 function getBounds(geometry: THREE.BufferGeometry) {
   geometry.computeBoundingBox();
@@ -153,136 +158,50 @@ describe('mxGeometry', () => {
   it('calcula alturas nominales MX exactas por defecto (estándar y oculto)', () => {
     expect(BASE_FLOOR_THICKNESS_MM).toBe(1.6);
     expect(CAP_ROOF_THICKNESS_MM).toBe(2.2);
-    expect(HIDDEN_SWITCH_POCKET_DEPTH_MM).toBe(2.6);
     expect(HIDDEN_BASE_FLOOR_MM).toBe(1.4);
-    expect(HIDDEN_CAP_POCKET_SIZE_MM).toBe(12.6);
-    expect(HIDDEN_CAP_POCKET_DEPTH_MM).toBe(4.6);
-    expect(HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM).toBe(0.2);
+    expect(getHiddenPocketDepthMm()).toBeCloseTo(2.2, 6);
+    // La brida real del switch mide 15.6 mm: el pozo anterior de 14.95 no la dejaba bajar
+    expect(getHiddenPocketSizeMm(DEFAULT_TOLERANCES)).toBeCloseTo(16.1, 6);
     expect(getBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(12.6, 4);
     expect(getCapBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(8.0, 4);
-    expect(getHiddenBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(15.0, 4);
+    expect(getHiddenBaseHeightMm(DEFAULT_TOLERANCES)).toBeCloseTo(14.6, 4);
   });
 
-  it('createMxHiddenSocketCutoutGeometry deja piso de 1.4 mm y pozo superior de 2.6 mm', () => {
-    const cutout = createMxHiddenSocketCutoutGeometry(DEFAULT_TOLERANCES);
+  const cavityGeometry = (topZ: number, pocketDepthMm = 0): THREE.BufferGeometry =>
+    geometryFromPositions(createBaseCavity(DEFAULT_TOLERANCES, topZ, pocketDepthMm).closed);
+
+  it('la cavidad oculta deja piso de 1.4 mm y un pozo que aloja la brida', () => {
+    const cutout = cavityGeometry(getHiddenBaseHeightMm(DEFAULT_TOLERANCES), getHiddenPocketDepthMm());
     const bounds = getBounds(cutout);
     expect(bounds.min.z).toBeCloseTo(HIDDEN_BASE_FLOOR_MM, 3);
     expect(bounds.max.z).toBeCloseTo(getHiddenBaseHeightMm(DEFAULT_TOLERANCES) + 2.0, 2);
-    expect(bounds.size.x).toBeCloseTo(DEFAULT_TOLERANCES.socketSizeMm + 0.8, 2);
+    expect(bounds.size.x).toBeCloseTo(getHiddenPocketSizeMm(DEFAULT_TOLERANCES), 2);
     expect(validateGeometry(cutout).valid).toBe(true);
     cutout.dispose();
   });
 
-  it('verifica la holgura cinemática real de 4.0 mm en modo oculto al ras', () => {
-    const cutZ = getHiddenBaseHeightMm(DEFAULT_TOLERANCES); // 15.0 mm
-    const baseOuterShape = createRoundedRectShape(24, 24, 4);
-    const baseOuter = extrudeShapeZ(baseOuterShape, cutZ, 0);
-    const hiddenBase = buildMxBaseFromOuterSolid(baseOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING, {
-      switchStyle: 'hidden',
-    });
-
-    const capOuterShape = createRoundedRectShape(24, 24, 4);
-    const capOuter = extrudeShapeZ(capOuterShape, 10, 0);
-    const hiddenCap = buildMxHiddenCapFromOuterSolid(capOuter, DEFAULT_TOLERANCES);
-
-    expect(validateGeometry(hiddenBase).valid).toBe(true);
-    expect(validateGeometry(hiddenCap).valid).toBe(true);
-    expect(validateGeometry(hiddenBase).hasNaN).toBe(false);
-    expect(validateGeometry(hiddenCap).hasNaN).toBe(false);
-
-    const baseBounds = getBounds(hiddenBase);
-    const capBounds = getBounds(hiddenCap);
-    expect(baseBounds.min.z).toBeCloseTo(0, 3);
-    expect(baseBounds.max.z).toBeCloseTo(cutZ, 2);
-    expect(capBounds.min.z).toBeCloseTo(0, 3);
-    expect(capBounds.max.z).toBeCloseTo(10, 2);
-
-    // Verificar que el bolsillo interior (12.6 x 12.6 x 4.6) y el vástago (Z=0.2..4.6) están tallados
-    // usando muestreo de vértices dentro del bolsillo:
-    const capPos = hiddenCap.getAttribute('position');
-    let stemMinZ = Infinity;
-    let pocketRoofZ = -Infinity;
-    for (let i = 0; i < capPos.count; i++) {
-      const x = capPos.getX(i);
-      const y = capPos.getY(i);
-      const z = capPos.getZ(i);
-      const r = Math.hypot(x, y);
-      // Dentro del vástago central (r <= 3.0) y lejos del borde exterior
-      if (r <= 3.0 && z > 0.05 && z < 4.5) {
-        if (z < stemMinZ) stemMinZ = z;
-      }
-      // En el anillo abierto del bolsillo (4.0 < r < 6.0)
-      if (r > 4.0 && r < 6.0 && z > 1.0 && z < 5.0) {
-        if (z > pocketRoofZ) pocketRoofZ = z;
-      }
-    }
-    expect(stemMinZ).toBeCloseTo(HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM, 2);
-    expect(pocketRoofZ).toBeCloseTo(HIDDEN_CAP_POCKET_DEPTH_MM, 2);
-
-    // Verificar que el volumen perdido sea coherente con un bolsillo de 12.6²×4.6 (~710 mm³) menos el vástago (~75 mm³)
-    const capVol = computeMeshVolumeMm3(hiddenCap);
-    const solidVol = computeMeshVolumeMm3(capOuter);
-    expect(solidVol - capVol).toBeGreaterThan(450);
-    expect(solidVol - capVol).toBeLessThan(850);
-
-    // Cinemática física (press = 0.0 mm en reposo vs press = 4.0 mm a fondo):
-    const switchPlateZ = cutZ - HIDDEN_SWITCH_POCKET_DEPTH_MM; // 12.4 mm
-    const switchHousingTopZ = switchPlateZ + 6.6; // 19.0 mm = cutZ + 4.0
-    const switchStemTipRestZ = switchPlateZ + 10.6; // 23.0 mm = cutZ + 8.0
-
-    const capBottomRestZ = cutZ + 4.2; // 19.2 mm
-    const crossBottomRestZ = capBottomRestZ + HIDDEN_CAP_STEM_BOTTOM_CLEARANCE_MM; // 19.4 mm
-    const crossTopRestZ = crossBottomRestZ + DEFAULT_TOLERANCES.stemDepthMm; // 23.4 mm
-    // En reposo el vástago '+' (cutZ + 8.0 = 23.0) encaja dentro de la cruceta (19.4..23.4)
-    expect(switchStemTipRestZ).toBeGreaterThan(crossBottomRestZ);
-    expect(switchStemTipRestZ).toBeLessThanOrEqual(crossTopRestZ + 1e-4);
-
-    // Al fondo del recorrido (press = 4.0 mm):
-    const pressMm = 4.0;
-    const capBottomPressedZ = capBottomRestZ - pressMm; // cutZ + 0.2 = 15.2 mm
-    const capBaseClearanceMm = capBottomPressedZ - cutZ;
-    const pocketCeilingPressedZ = capBottomPressedZ + HIDDEN_CAP_POCKET_DEPTH_MM; // cutZ + 4.8 = 19.8 mm
-    const verticalHousingClearanceMm = pocketCeilingPressedZ - switchHousingTopZ;
-    const lateralPocketClearanceMm = HIDDEN_CAP_POCKET_SIZE_MM - 11.0;
-
-    expect(capBaseClearanceMm).toBeCloseTo(0.2, 4);
-    expect(capBaseClearanceMm).toBeGreaterThan(0);
-    expect(verticalHousingClearanceMm).toBeCloseTo(0.8, 4);
-    expect(verticalHousingClearanceMm).toBeGreaterThan(0);
-    expect(lateralPocketClearanceMm).toBeCloseTo(1.6, 4);
-    expect(lateralPocketClearanceMm).toBeGreaterThan(0);
-
-    baseOuter.dispose();
-    hiddenBase.dispose();
-    capOuter.dispose();
-    hiddenCap.dispose();
-  });
-
-  it('buildMxSolidCapFromOuterSolid mantiene tapa maciza con cruceta (+) directa y argolla crown', () => {
-    const outerShape = createRoundedRectShape(24, 24, 4);
-    const outerSolid = extrudeShapeZ(outerShape, 10, 0);
-
-    const solidCap = buildMxSolidCapFromOuterSolid(outerSolid, DEFAULT_TOLERANCES);
-    const solidBounds = getBounds(solidCap);
-    const solidVol = computeMeshVolumeMm3(solidCap);
-
-    // Una tapa maciza de 24×24×10 (~5760 mm³) menos solo la cruceta (+) (~45 mm³) supera ampliamente 5000 mm³
-    expect(validateGeometry(solidCap).valid).toBe(true);
-    expect(solidBounds.min.z).toBeCloseTo(0, 3);
-    expect(solidBounds.max.z).toBeCloseTo(10, 2);
-    expect(solidVol).toBeGreaterThan(5000);
+  it('la tapa de figura lleva bolsillo, poste a ras de Z = 0 y argolla crown fundida', () => {
+    const outerSolid = extrudeShapeZ(createRoundedRectShape(24, 24, 4), 12, 0);
+    const cap = buildMxFigureCapFromOuterSolid(outerSolid, DEFAULT_TOLERANCES);
+    const bounds = getBounds(cap);
+    expect(validateGeometry(cap).valid).toBe(true);
+    expect(bounds.min.z).toBeCloseTo(0, 3);
+    expect(bounds.max.z).toBeCloseTo(12, 2);
+    // Bolsillo de 14 × 14 × 5 mm menos el poste; una tapa maciza chocaba con la carcasa del switch
+    const removed = computeMeshVolumeMm3(outerSolid) - computeMeshVolumeMm3(cap);
+    expect(removed).toBeGreaterThan(600);
+    expect(removed).toBeLessThan(900);
 
     // Argolla en coronilla: createKeyringGeometry devuelve null para la base
     const crownCfg = { ...DEFAULT_KEYRING, enabled: true, position: 'crown' as const };
-    expect(createKeyringGeometry(crownCfg, { x: 12, y: 12 }, 19)).toBeNull();
+    expect(createKeyringGeometry(crownCfg, BOX_ANCHORS, 19)).toBeNull();
 
-    const withCrown = attachCrownKeyringIfNeeded(solidCap.clone(), crownCfg);
-    const crownBounds = getBounds(withCrown);
+    const withCrown = attachCrownKeyringIfNeeded(cap.clone(), crownCfg);
     expect(validateGeometry(withCrown).valid).toBe(true);
-    expect(crownBounds.max.z).toBeGreaterThan(solidBounds.max.z + 4.0);
+    expect(getBounds(withCrown).max.z).toBeGreaterThan(bounds.max.z + 4.0);
 
     outerSolid.dispose();
-    solidCap.dispose();
+    cap.dispose();
     withCrown.dispose();
   });
 
@@ -386,11 +305,11 @@ describe('mxGeometry', () => {
 
   it('createKeyringGeometry devuelve null cuando está deshabilitada y genera malla para cada posición', () => {
     expect(
-      createKeyringGeometry({ ...DEFAULT_KEYRING, enabled: false }, { x: 12, y: 12 }, 12.6),
+      createKeyringGeometry({ ...DEFAULT_KEYRING, enabled: false }, BOX_ANCHORS, 12.6),
     ).toBeNull();
 
     for (const pos of ['top', 'left', 'right', 'corner'] as const) {
-      const ring = createKeyringGeometry({ ...DEFAULT_KEYRING, position: pos }, { x: 12, y: 12 }, 12.6);
+      const ring = createKeyringGeometry({ ...DEFAULT_KEYRING, position: pos }, BOX_ANCHORS, 12.6);
       expect(ring).not.toBeNull();
       const bounds = getBounds(ring!);
       expect(bounds.min.z).toBeCloseTo(0, 3);
@@ -400,8 +319,8 @@ describe('mxGeometry', () => {
     }
   });
 
-  it('createMxSocketCutoutGeometry deja piso cerrado de 1.6 mm y soporta bases más altas', () => {
-    const cutout = createMxSocketCutoutGeometry(DEFAULT_TOLERANCES);
+  it('la cavidad estándar deja piso cerrado de 1.6 mm y soporta bases más altas', () => {
+    const cutout = cavityGeometry(getBaseHeightMm(DEFAULT_TOLERANCES));
     const bounds = getBounds(cutout);
     expect(bounds.min.z).toBeCloseTo(1.6, 3);
     expect(bounds.max.z).toBeGreaterThan(14.0);
@@ -410,7 +329,7 @@ describe('mxGeometry', () => {
     cutout.dispose();
 
     // Base dividida más alta (20 mm): el labio superior debe alinearse arriba en Z = 20 mm
-    const tallCutout = createMxSocketCutoutGeometry(DEFAULT_TOLERANCES, 20);
+    const tallCutout = cavityGeometry(20);
     const tallBounds = getBounds(tallCutout);
     expect(tallBounds.min.z).toBeCloseTo(20 - DEFAULT_TOLERANCES.plateThicknessMm - DEFAULT_TOLERANCES.innerCavityDepthMm, 3);
     expect(tallBounds.max.z).toBeCloseTo(22.0, 2);
@@ -454,7 +373,7 @@ describe('mxGeometry', () => {
 });
 
 describe('toleranceTest', () => {
-  it('genera placa de calibración con 3 sockets MX y 3 crucetas (+) válidas en Z=0', () => {
+  it('genera placa de calibración con 3 sockets MX y 4 crucetas (+) válidas en Z=0', () => {
     const pack = buildToleranceTestPack(DEFAULT_TOLERANCES);
 
     const baseVal = validateGeometry(pack.baseTestGeometry);
@@ -539,8 +458,8 @@ describe('stlExporter', () => {
 
     const colorLayers: ColorLayerSpec[] = [
       { layerIndex: 0, label: 'Base tapa', colorHex: '#f8fafc', zStartMm: 0, zEndMm: 8.0, pauseLayerNumber: 1 },
-      { layerIndex: 1, label: 'Relieve rosa', colorHex: '#f472b6', zStartMm: 8.0, zEndMm: 9.2, pauseLayerNumber: 40 },
-      { layerIndex: 2, label: 'Detalles', colorHex: '#0ea5e9', zStartMm: 9.2, zEndMm: 10.0, pauseLayerNumber: 46 },
+      { layerIndex: 1, label: 'Relieve rosa', colorHex: '#f472b6', zStartMm: 8.0, zEndMm: 9.2, pauseLayerNumber: 41 },
+      { layerIndex: 2, label: 'Detalles', colorHex: '#0ea5e9', zStartMm: 9.2, zEndMm: 10.0, pauseLayerNumber: 47 },
     ];
 
     const buildResult: ClickerBuildResult = {
@@ -554,8 +473,8 @@ describe('stlExporter', () => {
 
     const instructions = generateOrcaSlicerInstructions('Patita Kawaii', buildResult, DEFAULT_TOLERANCES);
     expect(instructions).toContain('M600');
-    expect(instructions).toContain('Capa 40');
-    expect(instructions).toContain('Capa 46');
+    expect(instructions).toContain('Capa 41');
+    expect(instructions).toContain('Capa 47');
     expect(instructions).toContain('Z = 8.00 mm');
     expect(instructions).toContain('Z = 9.20 mm');
     expect(instructions).toContain('Creality K1 Max');
