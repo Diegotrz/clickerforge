@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import type { ColorLayerSpec } from '../types/clicker';
 
@@ -9,10 +9,30 @@ export interface ColorPauseGuideProps {
 
 export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const sortedLayers = [...colorLayers].sort((a, b) => a.zStartMm - b.zStartMm);
-  const totalHeightMm =
-    sortedLayers.length > 0 ? Math.max(...sortedLayers.map((l) => l.zEndMm), 0.2) : 0;
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const sortedLayers = useMemo(
+    () => [...colorLayers].sort((a, b) => a.zStartMm - b.zStartMm),
+    [colorLayers]
+  );
+
+  const totalHeightMm = useMemo(() => {
+    if (sortedLayers.length === 0) return 0;
+    let maxEnd = 0.2;
+    for (const layer of sortedLayers) {
+      if (layer.zEndMm > maxEnd) maxEnd = layer.zEndMm;
+    }
+    return maxEnd;
+  }, [sortedLayers]);
+
   const pauseCount = Math.max(0, sortedLayers.length - 1);
 
   const buildSummaryText = () => {
@@ -49,7 +69,13 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
       document.body.removeChild(textarea);
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   // Estado colapsado en una sola línea cuando hay 0 o 1 color
@@ -64,15 +90,15 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
         <div className="flex min-w-0 items-center gap-2">
           {singleLayer && (
             <span
-              className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+              className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
               style={{ backgroundColor: singleLayer.colorHex }}
             />
           )}
-          <span className="truncate text-[11px] font-medium text-zinc-400">
+          <span className="truncate text-[11px] font-medium text-ink-secondary">
             M600 · 1 color · sin pausas
           </span>
         </div>
-        <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+        <span className="shrink-0 font-mono text-[11px] text-ink-secondary tabular-nums">
           {layerHeightMm.toFixed(2)} mm
         </span>
       </section>
@@ -85,12 +111,12 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
       data-collapsed="false"
       className="space-y-2.5"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-baseline gap-2">
-          <h2 className="text-[11px] font-semibold tracking-wider text-zinc-300 uppercase">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h2 className="text-[11px] font-semibold tracking-wider text-ink uppercase">
             Pausas M600
           </h2>
-          <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+          <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
             {sortedLayers.length} col · {layerHeightMm.toFixed(2)} mm
           </span>
         </div>
@@ -99,10 +125,10 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
           type="button"
           data-testid="copy-m600-btn"
           onClick={handleCopy}
-          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
+          className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
             copied
               ? 'bg-emerald-500/15 text-emerald-300'
-              : 'text-zinc-400 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+              : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink'
           }`}
           title="Copiar lista de capas M600 para OrcaSlicer"
           aria-label="Copiar pausas M600"
@@ -122,20 +148,20 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
       </div>
 
       <div className="flex gap-2.5">
-        {/* Barra vertical proporcional minimalista */}
+        {/* Barra vertical proporcional alineada de Capa 1 (arriba) a Capa N (abajo) */}
         <div
-          className="flex w-1.5 shrink-0 flex-col-reverse overflow-hidden rounded-full bg-white/[0.06]"
+          className="flex w-1.5 shrink-0 flex-col overflow-hidden rounded-full bg-white/[0.06]"
           aria-label="Pila visual proporcional de capas de filamento"
         >
           {sortedLayers.map((layer) => {
             const thickness = Math.max(0.15, layer.zEndMm - layer.zStartMm);
-            const pct = totalHeightMm > 0 ? (thickness / totalHeightMm) * 100 : 100;
             return (
               <div
                 key={`${layer.layerIndex}-${layer.zStartMm}`}
                 className="w-full transition-all"
                 style={{
-                  height: `${Math.max(10, pct)}%`,
+                  flexGrow: thickness,
+                  flexBasis: 0,
                   minHeight: '8px',
                   backgroundColor: layer.colorHex,
                 }}
@@ -156,25 +182,25 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+                    className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
                     style={{ backgroundColor: layer.colorHex }}
                   />
                   <div className="min-w-0">
-                    <span className="block truncate text-[11px] font-medium text-[#F4F4F5]">
+                    <span className="block truncate text-[11px] font-medium text-ink">
                       {layer.label}
                     </span>
-                    <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                    <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
                       {layer.zStartMm.toFixed(2)}–{layer.zEndMm.toFixed(2)} mm
                     </span>
                   </div>
                 </div>
 
                 {isPause ? (
-                  <span className="shrink-0 rounded-md bg-[#FF5C28]/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#FF5C28] ring-1 ring-[#FF5C28]/30 tabular-nums">
+                  <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-accent ring-1 ring-accent/35 tabular-nums">
                     Capa {layer.pauseLayerNumber}
                   </span>
                 ) : (
-                  <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                  <span className="shrink-0 font-mono text-[11px] text-ink-secondary tabular-nums">
                     Capa 1
                   </span>
                 )}
@@ -184,8 +210,8 @@ export function ColorPauseGuide({ colorLayers, layerHeightMm }: ColorPauseGuideP
         </ol>
       </div>
 
-      <p className="text-[10px] leading-snug text-zinc-500">
-        OrcaSlicer: clic derecho en cada <span className="text-zinc-300">Capa N</span> → Añadir pausa M600.
+      <p className="text-[11px] leading-snug text-ink-secondary">
+        OrcaSlicer: clic derecho en cada <span className="font-medium text-ink">Capa N</span> → Añadir pausa M600.
       </p>
     </section>
   );

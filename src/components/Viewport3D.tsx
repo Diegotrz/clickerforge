@@ -1,5 +1,6 @@
 import {
   type ComponentRef,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,19 +9,18 @@ import {
   useState,
 } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
-import { Grid, Html, OrbitControls } from '@react-three/drei';
-import * as THREE from 'three';
 import {
-  Box,
-  Layers,
-  LayoutGrid,
-  Loader2,
-  MousePointerClick,
-  RotateCcw,
-  Scissors,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+  ContactShadows,
+  Environment,
+  GizmoHelper,
+  GizmoViewport,
+  Grid,
+  Html,
+  Lightformer,
+  OrbitControls,
+} from '@react-three/drei';
+import * as THREE from 'three';
+import { Layers, MousePointerClick, Scissors } from 'lucide-react';
 import type {
   ClickerBuildResult,
   ColorLayerSpec,
@@ -41,6 +41,7 @@ import {
 } from '../cad/mxLayout';
 import { MX_HOUSING_TOP_MM, MX_STEM_PROTRUSION_MM, MX_TRAVEL_MM } from '../cad/mxSwitch';
 import { SwitchPreview3D, type SwitchPreviewHandle } from './SwitchPreview3D';
+import { SliderField } from './ui/SliderField';
 
 export interface MeshLivePreviewState {
   active: boolean;
@@ -64,10 +65,13 @@ export interface Viewport3DProps {
   baseColorHex?: string;
   meshLivePreview?: MeshLivePreviewState | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
+  /** @deprecated Top toolbar is rendered by App; retained for backwards compatibility. */
   hideTopToolbar?: boolean;
   soundEnabled?: boolean;
   onSoundEnabledChange?: (enabled: boolean) => void;
   resetCameraSignal?: number;
+  leftOpen?: boolean;
+  rightOpen?: boolean;
 }
 
 interface DimensionsMm {
@@ -78,17 +82,160 @@ interface DimensionsMm {
 
 const DEFAULT_CAMERA_POS = new THREE.Vector3(58, 48, 58);
 const DEFAULT_TARGET_POS = new THREE.Vector3(0, 10, 0);
-
-/** Default view, moved back only as far as a tall or wide assembly needs to clear the panels. */
-function frameAssembly(heightMm: number, spanMm: number): { goalPos: THREE.Vector3; goalTarget: THREE.Vector3 } {
-  const zoom = THREE.MathUtils.clamp(Math.max((0.95 * heightMm + 0.42 * spanMm) / 47, spanMm / 48), 1, 2.6);
-  const goalTarget = DEFAULT_TARGET_POS.clone();
-  goalTarget.y += Math.max(0, (heightMm - 28) / 2);
-  const goalPos = DEFAULT_CAMERA_POS.clone().sub(DEFAULT_TARGET_POS).multiplyScalar(zoom).add(goalTarget);
-  return { goalPos, goalTarget };
-}
+const DEFAULT_CAMERA_OFFSET = DEFAULT_CAMERA_POS.clone().sub(DEFAULT_TARGET_POS);
 const PLATE_TARGET_POS = new THREE.Vector3(0, 5, 0);
 const PLATE_CAMERA_POS = new THREE.Vector3(0, 92, 112);
+const PLATE_CAMERA_OFFSET = PLATE_CAMERA_POS.clone().sub(PLATE_TARGET_POS);
+
+/** Assigns a stable monotonic ID to each BufferGeometry without leaking memory. */
+const geometryIdMap = new WeakMap<THREE.BufferGeometry, number>();
+let nextGeometryId = 1;
+function getGeometryId(geometry: THREE.BufferGeometry | null | undefined): number {
+  if (!geometry) return 0;
+  let id = geometryIdMap.get(geometry);
+  if (id === undefined) {
+    id = nextGeometryId++;
+    geometryIdMap.set(geometry, id);
+  }
+  return id;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable || Boolean(target.closest('[contenteditable="true"]'));
+}
+
+/**
+ * Default view, smoothly framed for tall/wide assemblies, exploded vertical separation,
+ * and portrait mobile viewports (`aspect < 1`) so the clicker never clips off-screen.
+ */
+function frameAssembly(
+  heightMm: number,
+  spanMm: number,
+  aspect = 1.6,
+  explodedExtraMm = 0,
+): { goalPos: THREE.Vector3; goalTarget: THREE.Vector3 } {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const portraitScale = safeAspect < 1 ? Math.max(1, 1.05 / Math.max(safeAspect, 0.42)) : 1;
+  const effectiveHeightMm = heightMm + Math.max(0, explodedExtraMm);
+
+  const heightZoom = (0.95 * effectiveHeightMm + 0.42 * spanMm) / 45;
+  const widthZoom = (spanMm / (safeAspect < 1 ? 40 : 48)) * portraitScale;
+  const explodedMinZoom = explodedExtraMm > 0 ? 1 + explodedExtraMm / 56 : 1;
+
+  const zoom = THREE.MathUtils.clamp(
+    Math.max(1, heightZoom, widthZoom, explodedMinZoom, portraitScale),
+    1,
+    3.8,
+  );
+
+  const goalTarget = DEFAULT_TARGET_POS.clone();
+  goalTarget.y += Math.max(0, (effectiveHeightMm - 26) * 0.46);
+  if (explodedExtraMm > 0) {
+    goalTarget.y = Math.max(goalTarget.y, effectiveHeightMm * 0.44);
+  }
+
+  const goalPos = DEFAULT_CAMERA_OFFSET.clone().multiplyScalar(zoom).add(goalTarget);
+  return { goalPos, goalTarget };
+}
+
+function framePlate(
+  plateSpanMm: number,
+  aspect = 1.6,
+): { goalPos: THREE.Vector3; goalTarget: THREE.Vector3 } {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const portraitScale = safeAspect < 1 ? Math.max(1, 1.05 / Math.max(safeAspect, 0.42)) : 1;
+  const zoom = THREE.MathUtils.clamp(Math.max(1, plateSpanMm / 92) * portraitScale, 1, 2.7);
+  const goalTarget = PLATE_TARGET_POS.clone();
+  const goalPos = PLATE_CAMERA_OFFSET.clone().multiplyScalar(zoom).add(goalTarget);
+  return { goalPos, goalTarget };
+}
+
+/**
+ * 100% local procedural studio IBL environment (no external HDRI URLs).
+ * Memoized with zero changing props so the 6-face cubemap bakes once on mount.
+ */
+const StudioEnvironment = memo(function StudioEnvironment() {
+  const invalidate = useThree((state) => state.invalidate);
+
+  useEffect(() => {
+    invalidate();
+  }, [invalidate]);
+
+  return (
+    <Environment resolution={256} frames={1}>
+      {/* Overhead softbox key panel */}
+      <Lightformer
+        form="rect"
+        intensity={2.1}
+        color="#fffaf5"
+        position={[0, 12, 4]}
+        rotation={[Math.PI / 2, 0, 0]}
+        scale={[18, 12, 1]}
+      />
+      {/* Warm studio side fill */}
+      <Lightformer
+        form="rect"
+        intensity={1.3}
+        color="#ffe4cc"
+        position={[14, 5, 8]}
+        scale={[10, 8, 1]}
+        target={[0, 0, 0]}
+      />
+      {/* Cool rim strip for crisp silhouette separation */}
+      <Lightformer
+        form="rect"
+        intensity={1.55}
+        color="#cfe2ff"
+        position={[-14, 6, -10]}
+        scale={[14, 5, 1]}
+        target={[0, 0, 0]}
+      />
+      {/* Subtle low fill ring to lift underside contrast on dark PLA */}
+      <Lightformer
+        form="ring"
+        intensity={0.5}
+        color="#e4e4e7"
+        position={[0, -8, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={[16, 16, 1]}
+      />
+    </Environment>
+  );
+});
+
+/**
+ * Demand-friendly contact shadows: re-bakes a single frame whenever `bakeKey`
+ * changes without remounting WebGLRenderTargets, and invalidates immediately.
+ */
+const StudioContactShadows = memo(function StudioContactShadows({
+  bakeKey,
+}: {
+  bakeKey: string;
+}) {
+  const invalidate = useThree((state) => state.invalidate);
+
+  useEffect(() => {
+    invalidate();
+    const rafId = window.requestAnimationFrame(() => invalidate());
+    return () => window.cancelAnimationFrame(rafId);
+  }, [bakeKey, invalidate]);
+
+  return (
+    <ContactShadows
+      position={[0, 0.01, 0]}
+      opacity={0.48}
+      scale={120}
+      blur={2.1}
+      far={45}
+      resolution={256}
+      frames={1}
+      color="#000000"
+    />
+  );
+});
 
 /**
  * WebAudio synthesizer for a crisp tactile Cherry MX Blue "clicky" sound.
@@ -314,6 +461,8 @@ interface SceneContentProps {
   pressTriggerCount: number;
   soundEnabled: boolean;
   resetCameraSignal: number;
+  leftOpen: boolean;
+  rightOpen: boolean;
   onCapClick: () => void;
   playDownstroke: (enabled: boolean) => void;
   playUpstroke: (enabled: boolean) => void;
@@ -532,12 +681,15 @@ function SceneContent({
   pressTriggerCount,
   soundEnabled,
   resetCameraSignal,
+  leftOpen,
+  rightOpen,
   onCapClick,
   playDownstroke,
   playUpstroke,
 }: SceneContentProps) {
   const camera = useThree((state) => state.camera);
   const invalidate = useThree((state) => state.invalidate);
+  const size = useThree((state) => state.size);
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   const [capHovered, setCapHovered] = useState(false);
   const capMeshRef = useRef<THREE.Mesh>(null);
@@ -546,13 +698,24 @@ function SceneContent({
   const capRestZRef = useRef(0);
   /** Assembled height and widest footprint (mm), for framing the camera. */
   const assemblySizeRef = useRef<[heightMm: number, spanMm: number]>([28, 34]);
+  const plateSpanRef = useRef(78);
 
-  // Set initial OrbitControls target once so re-renders never override user camera panning
-  useEffect(() => {
-    if (controlsRef.current) {
-      controlsRef.current.target.copy(DEFAULT_TARGET_POS);
-      controlsRef.current.update();
+  const aspect = size.height > 0 ? size.width / size.height : 1.6;
+  const orientation: 'portrait' | 'landscape' = aspect < 1 ? 'portrait' : 'landscape';
+  const aspectRef = useRef(aspect);
+  aspectRef.current = aspect;
+  const explodedRatioRef = useRef(explodedRatio);
+  explodedRatioRef.current = explodedRatio;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+
+  const computeGoalCamera = useCallback((mode: ViewportViewMode, currentAspect: number) => {
+    if (mode === 'plate') {
+      return framePlate(plateSpanRef.current, currentAspect);
     }
+    const [hMm, sMm] = assemblySizeRef.current;
+    const extraMm = mode === 'exploded' ? Math.max(explodedRatioRef.current, 0.75) * 46 : 0;
+    return frameAssembly(hMm, sMm, currentAspect, extraMm);
   }, []);
 
   // Camera smooth transition state
@@ -565,6 +728,50 @@ function SceneContent({
     goalPos: DEFAULT_CAMERA_POS.clone(),
     goalTarget: DEFAULT_TARGET_POS.clone(),
   });
+
+  // Initial framing on mount, when first buildResult arrives, or when toggling portrait <-> landscape
+  const hasInitialFramedRef = useRef(false);
+  const prevOrientationRef = useRef<'portrait' | 'landscape' | null>(null);
+  useEffect(() => {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    const orientationChanged =
+      prevOrientationRef.current !== null && prevOrientationRef.current !== orientation;
+    const firstBuildArrived = Boolean(buildResult) && !hasInitialFramedRef.current;
+
+    if (prevOrientationRef.current === null) {
+      prevOrientationRef.current = orientation;
+      const { goalPos, goalTarget } = computeGoalCamera(viewModeRef.current, aspectRef.current);
+      camera.position.copy(goalPos);
+      camera.lookAt(goalTarget);
+      if (controlsRef.current) {
+        controlsRef.current.target.copy(goalTarget);
+        controlsRef.current.update();
+      }
+      if (buildResult) {
+        hasInitialFramedRef.current = true;
+      }
+      invalidate();
+      return;
+    }
+
+    if (orientationChanged || firstBuildArrived) {
+      prevOrientationRef.current = orientation;
+      if (buildResult) {
+        hasInitialFramedRef.current = true;
+      }
+      camTransitionRef.current = {
+        active: true,
+        ...computeGoalCamera(viewModeRef.current, aspectRef.current),
+      };
+      invalidate();
+    }
+  }, [buildResult, orientation, size.width, size.height, camera, computeGoalCamera, invalidate]);
+
+  // Reposition ViewCube Gizmo immediately on demand frameloop when docks open/close
+  useEffect(() => {
+    invalidate();
+  }, [leftOpen, rightOpen, invalidate]);
 
   // Click animation timeline state (crisp press + spring rebound)
   const clickAnimRef = useRef<{
@@ -598,31 +805,33 @@ function SceneContent({
     };
   }, [capHovered]);
 
-  // Smoothly reframe on explicit camera reset or when switching to/from OrcaSlicer plate
+  // Smoothly reframe when switching to/from OrcaSlicer plate or Exploded view
   const prevViewModeRef = useRef<ViewportViewMode>(viewMode);
   useEffect(() => {
-    if (viewMode === 'plate' && prevViewModeRef.current !== 'plate') {
-      camTransitionRef.current = {
-        active: true,
-        goalPos: PLATE_CAMERA_POS.clone(),
-        goalTarget: PLATE_TARGET_POS.clone(),
-      };
-    } else if (viewMode !== 'plate' && prevViewModeRef.current === 'plate') {
-      camTransitionRef.current = { active: true, ...frameAssembly(...assemblySizeRef.current) };
+    const prev = prevViewModeRef.current;
+    if (prev !== viewMode) {
+      const involvesPlate = viewMode === 'plate' || prev === 'plate';
+      const involvesExploded = viewMode === 'exploded' || prev === 'exploded';
+      if (involvesPlate || involvesExploded) {
+        camTransitionRef.current = {
+          active: true,
+          ...computeGoalCamera(viewMode, aspectRef.current),
+        };
+      }
+      prevViewModeRef.current = viewMode;
+      invalidate();
     }
-    prevViewModeRef.current = viewMode;
-    invalidate();
-  }, [viewMode, invalidate]);
+  }, [viewMode, computeGoalCamera, invalidate]);
 
   useEffect(() => {
     if (resetCameraSignal === 0) return;
-    camTransitionRef.current =
-      viewMode === 'plate'
-        ? { active: true, goalPos: PLATE_CAMERA_POS.clone(), goalTarget: PLATE_TARGET_POS.clone() }
-        : { active: true, ...frameAssembly(...assemblySizeRef.current) };
+    camTransitionRef.current = {
+      active: true,
+      ...computeGoalCamera(viewModeRef.current, aspectRef.current),
+    };
     invalidate();
-    // Only on the signal: changing the view must not undo the user's camera
-  }, [resetCameraSignal]);
+    // Only on the signal: changing unrelated state must not undo the user's camera
+  }, [resetCameraSignal, computeGoalCamera, invalidate]);
 
   const applyPress = (offsetMm: number): void => {
     const pressed = viewMode === 'plate' ? 0 : offsetMm;
@@ -720,8 +929,9 @@ function SceneContent({
   const baseMaterial = useMemo(() => {
     return new THREE.MeshStandardMaterial({
       color: baseColorHex || '#334155',
-      roughness: 0.62,
-      metalness: 0.08,
+      roughness: 0.48,
+      metalness: 0.04,
+      envMapIntensity: 0.85,
       clippingPlanes: activeClippingPlanes,
       clipShadows: true,
       side: viewMode === 'section' ? THREE.DoubleSide : THREE.FrontSide,
@@ -731,8 +941,9 @@ function SceneContent({
   const capMaterial = useMemo(() => {
     return new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.44,
-      metalness: 0.04,
+      roughness: 0.36,
+      metalness: 0.03,
+      envMapIntensity: 0.9,
       clippingPlanes: activeClippingPlanes,
       clipShadows: true,
       side: viewMode === 'section' ? THREE.DoubleSide : THREE.FrontSide,
@@ -745,6 +956,20 @@ function SceneContent({
       capMaterial.dispose();
     };
   }, [baseMaterial, capMaterial]);
+
+  // Crisp CAD outline frame for X-section clipping plane (avoids muddying dark backdrop)
+  const sectionOutlineGeo = useMemo(() => {
+    const plane = new THREE.PlaneGeometry(58, 42);
+    const edges = new THREE.EdgesGeometry(plane);
+    plane.dispose();
+    return edges;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      sectionOutlineGeo.dispose();
+    };
+  }, [sectionOutlineGeo]);
 
   // Dashed alignment guide line for exploded view
   const guideLineGeo = useMemo(() => {
@@ -818,12 +1043,31 @@ function SceneContent({
     [capPosX, capPosY, capPosZ],
   );
   capRestZRef.current = capPosZ;
+  plateSpanRef.current = totalPlateSpan;
   assemblySizeRef.current = [
     capSeatZ + (capMetrics?.dims.z ?? 9),
     Math.max(baseWidthX, capWidthX, baseMetrics?.dims.y ?? 0, capMetrics?.dims.y ?? 0),
   ];
 
   const switchPosZ = switchBaseZ + switchLiftMm;
+
+  const baseGeoId = getGeometryId(buildResult?.baseGeometry);
+  const capGeoId = getGeometryId(buildResult?.capGeometry);
+  const explodedBucket = viewMode === 'exploded' ? Math.round(explodedRatio * 5) : 0;
+  const contactShadowBakeKey = `${baseGeoId}-${capGeoId}-${viewMode}-${explodedBucket}-${meshLivePreview?.active ? 1 : 0}`;
+
+  // Dock-aware ViewCube Gizmo layout (hidden on tiny mobile screens < 640px so Probar Click stays uncluttered)
+  const showGizmo = size.width >= 640;
+  const gizmoAlignment: 'bottom-right' | 'bottom-left' =
+    size.width < 1220 && rightOpen && !leftOpen ? 'bottom-left' : 'bottom-right';
+  const gizmoMargin: [number, number] =
+    gizmoAlignment === 'bottom-left'
+      ? [56, 60]
+      : rightOpen
+        ? size.width >= 1220
+          ? [356, 60]
+          : [348, 112]
+        : [56, 60];
 
   const handleCapPointerDown = (e: ThreeEvent<PointerEvent>) => {
     e.stopPropagation();
@@ -833,17 +1077,20 @@ function SceneContent({
 
   return (
     <>
-      <color attach="background" args={['#0C0D10']} />
-      <fog attach="fog" args={['#0C0D10', 180, 420]} />
+      <color attach="background" args={['#0B0C0F']} />
+      <fog attach="fog" args={['#0B0C0F', 240, 560]} />
 
-      {/* 3-Point Neutral/Warm Studio Lighting (high contrast for light & dark prints) */}
-      <hemisphereLight args={['#f4f4f5', '#18181b', 0.62]} />
-      <ambientLight intensity={0.28} />
+      {/* 100% Local Procedural Studio IBL Environment (bakes once) */}
+      <StudioEnvironment />
+
+      {/* 3-Point Neutral/Warm Studio Lighting (high contrast for light & dark PLA prints) */}
+      <hemisphereLight args={['#f4f4f5', '#18181b', 0.42]} />
+      <ambientLight intensity={0.14} />
 
       {/* Warm soft key light with crisp shadows */}
       <directionalLight
         position={[70, 105, 65]}
-        intensity={1.65}
+        intensity={1.45}
         color="#fff7ed"
         castShadow
         shadow-mapSize-width={1024}
@@ -858,15 +1105,15 @@ function SceneContent({
       />
 
       {/* Subtle cool neutral rim light (edge separation) */}
-      <directionalLight position={[-65, 42, -58]} intensity={0.85} color="#d4d4d8" />
+      <directionalLight position={[-65, 42, -58]} intensity={0.7} color="#d4d4d8" />
 
       {/* Balanced neutral fill light */}
-      <directionalLight position={[-50, 26, 55]} intensity={0.55} color="#e4e4e7" />
+      <directionalLight position={[-50, 26, 55]} intensity={0.4} color="#e4e4e7" />
 
       {/* Creality K1 Max Graphite Build Plate Grid (10 mm minor / 50 mm major) */}
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.04, 0]} receiveShadow>
         <planeGeometry args={[300, 300]} />
-        <meshStandardMaterial color="#101116" roughness={0.94} metalness={0.04} />
+        <meshStandardMaterial color="#0E1015" roughness={0.94} metalness={0.04} />
       </mesh>
       <Grid
         position={[0, 0, 0]}
@@ -882,6 +1129,9 @@ function SceneContent({
         infiniteGrid={false}
       />
 
+      {/* Grounded contact ambient occlusion under base/cap (rebakes once on change) */}
+      <StudioContactShadows bakeKey={contactShadowBakeKey} />
+
       {/* Discrete plate scale markers (0, 50mm axes) */}
       <group position={[0, 0.02, 0]}>
         <mesh position={[25, 0, 0]}>
@@ -894,18 +1144,13 @@ function SceneContent({
         </mesh>
       </group>
 
-      {/* Section plane guide outline (visible only in section mode) */}
+      {/* Crisp section plane guide outline (visible only in section mode) */}
       {viewMode === 'section' && (
-        <mesh position={[sectionOffsetMm, 18, 0]} rotation={[0, Math.PI / 2, 0]}>
-          <planeGeometry args={[58, 42]} />
-          <meshBasicMaterial
-            color="#FF5C28"
-            transparent
-            opacity={0.07}
-            side={THREE.DoubleSide}
-            depthWrite={false}
-          />
-        </mesh>
+        <group position={[sectionOffsetMm, 18, 0]} rotation={[0, Math.PI / 2, 0]}>
+          <lineSegments geometry={sectionOutlineGeo}>
+            <lineBasicMaterial color="#FF5C28" transparent opacity={0.55} />
+          </lineSegments>
+        </group>
       )}
 
       {/* === Z-UP CAD ASSEMBLY GROUP (+Z becomes world +Y) === */}
@@ -989,7 +1234,7 @@ function SceneContent({
             center
             distanceFactor={95}
           >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/[0.12] bg-[#141519]/90 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-zinc-200 shadow-lg backdrop-blur">
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/[0.12] bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-ink shadow-lg">
               BASE · Z=0
             </div>
           </Html>
@@ -1005,7 +1250,7 @@ function SceneContent({
             center
             distanceFactor={95}
           >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-[#FF5C28]/45 bg-[#141519]/90 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-[#FF5C28] shadow-lg backdrop-blur">
+            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-accent/45 bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-accent shadow-lg">
               TAPA · BOCA ARRIBA
             </div>
           </Html>
@@ -1018,26 +1263,33 @@ function SceneContent({
         enableDamping
         dampingFactor={0.08}
         minDistance={18}
-        maxDistance={260}
+        maxDistance={420}
         maxPolarAngle={Math.PI * 0.62}
         onStart={() => {
           camTransitionRef.current.active = false;
         }}
       />
+
+      {/* Interactive CAD ViewCube Gizmo (snaps camera to X/Y/Z axes) */}
+      {showGizmo && (
+        <GizmoHelper
+          alignment={gizmoAlignment}
+          margin={gizmoMargin}
+          onTarget={() => controlsRef.current?.target ?? DEFAULT_TARGET_POS}
+          onUpdate={() => {
+            camTransitionRef.current.active = false;
+            controlsRef.current?.update();
+          }}
+        >
+          <GizmoViewport
+            axisColors={['#ef4444', '#22c55e', '#3b82f6']}
+            labelColor="#F4F4F5"
+          />
+        </GizmoHelper>
+      )}
     </>
   );
 }
-
-const VIEW_MODES: Array<{
-  id: ViewportViewMode;
-  label: string;
-  icon: typeof Box;
-}> = [
-  { id: 'assembled', label: 'Ensamblado', icon: Box },
-  { id: 'exploded', label: 'Explotada', icon: Layers },
-  { id: 'section', label: 'Corte', icon: Scissors },
-  { id: 'plate', label: 'Placa K1 Max', icon: LayoutGrid },
-];
 
 export function Viewport3D({
   buildResult,
@@ -1045,39 +1297,74 @@ export function Viewport3D({
   viewMode,
   onViewModeChange,
   isBuilding = false,
-  buildingLabel,
   baseColorHex = '#334155',
   meshLivePreview = null,
   keyringLivePreview = null,
-  hideTopToolbar = false,
-  soundEnabled: soundEnabledProp,
-  onSoundEnabledChange,
+  soundEnabled = true,
   resetCameraSignal: resetCameraSignalProp,
+  leftOpen = false,
+  rightOpen = false,
 }: Viewport3DProps) {
   const [explodedPercent, setExplodedPercent] = useState(65);
   const [sectionOffsetMm, setSectionOffsetMm] = useState(0);
-  const [internalSoundEnabled, setInternalSoundEnabled] = useState(true);
   const [clickCount, setClickCount] = useState(0);
   const [pressTriggerCount, setPressTriggerCount] = useState(0);
-  const [internalResetCameraSignal, setInternalResetCameraSignal] = useState(0);
+  const [internalResetCount, setInternalResetCount] = useState(0);
 
-  const soundEnabled = soundEnabledProp ?? internalSoundEnabled;
-  const resetCameraSignal = resetCameraSignalProp ?? internalResetCameraSignal;
-
-  const toggleSound = useCallback(() => {
-    const next = !soundEnabled;
-    if (onSoundEnabledChange) {
-      onSoundEnabledChange(next);
-    } else {
-      setInternalSoundEnabled(next);
-    }
-  }, [soundEnabled, onSoundEnabledChange]);
+  const resetCameraSignal = (resetCameraSignalProp ?? 0) + internalResetCount;
 
   const { playDownstroke, playUpstroke } = useMxBlueAudio();
 
   const triggerClick = useCallback(() => {
     setClickCount((prev) => prev + 1);
     setPressTriggerCount((prev) => prev + 1);
+  }, []);
+
+  // Stable ref for global CAD keyboard shortcuts (single listener for component lifetime)
+  const shortcutStateRef = useRef({
+    canClick: Boolean(buildResult) && viewMode !== 'plate',
+    onViewModeChange,
+    triggerClick,
+  });
+  shortcutStateRef.current = {
+    canClick: Boolean(buildResult) && viewMode !== 'plate',
+    onViewModeChange,
+    triggerClick,
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+
+      if (e.code === 'Space') {
+        if (!shortcutStateRef.current.canClick) return;
+        e.preventDefault();
+        shortcutStateRef.current.triggerClick();
+        return;
+      }
+
+      if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        setInternalResetCount((n) => n + 1);
+        return;
+      }
+
+      if (e.shiftKey) return;
+      if (e.key === '1') {
+        shortcutStateRef.current.onViewModeChange('assembled');
+      } else if (e.key === '2') {
+        shortcutStateRef.current.onViewModeChange('exploded');
+      } else if (e.key === '3') {
+        shortcutStateRef.current.onViewModeChange('section');
+      } else if (e.key === '4') {
+        shortcutStateRef.current.onViewModeChange('plate');
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
   const baseMetrics = useMemo(
@@ -1090,13 +1377,13 @@ export function Viewport3D({
   );
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#0C0D10] select-none">
+    <div className="relative h-full w-full overflow-hidden bg-canvas select-none">
       {/* Subtle warm/neutral studio vignette */}
       <div
         className="pointer-events-none absolute inset-0 z-0"
         style={{
           background:
-            'radial-gradient(ellipse at 50% 42%, rgba(255, 244, 232, 0.055) 0%, rgba(12, 13, 16, 0) 68%)',
+            'radial-gradient(ellipse at 50% 42%, rgba(255, 244, 232, 0.05) 0%, rgba(11, 12, 15, 0) 68%)',
         }}
       />
 
@@ -1130,74 +1417,18 @@ export function Viewport3D({
           pressTriggerCount={pressTriggerCount}
           soundEnabled={soundEnabled}
           resetCameraSignal={resetCameraSignal}
+          leftOpen={leftOpen}
+          rightOpen={rightOpen}
           onCapClick={triggerClick}
           playDownstroke={playDownstroke}
           playUpstroke={playUpstroke}
         />
       </Canvas>
 
-      {/* Top Floating View Mode Toolbar (optional; hidden when App renders unified 48px bar) */}
-      {!hideTopToolbar && (
-        <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex flex-wrap items-center justify-between gap-2">
-          <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-white/[0.08] bg-[#141519]/88 p-1 shadow-xl backdrop-blur-xl">
-            {VIEW_MODES.map(({ id, label, icon: Icon }) => {
-              const active = viewMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onViewModeChange(id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
-                    active
-                      ? 'bg-[#FF5C28]/18 text-[#FF5C28] ring-1 ring-[#FF5C28]/45 shadow-sm'
-                      : 'text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Right Quick Controls */}
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            {isBuilding && (
-              <div className="flex items-center gap-1.5 rounded-lg border border-[#FF5C28]/35 bg-[#141519]/88 px-2.5 py-1.5 text-xs font-medium text-[#FF5C28] shadow-lg backdrop-blur-xl">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>{buildingLabel ?? 'Construyendo...'}</span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={toggleSound}
-              title={soundEnabled ? 'Silenciar click MX Azul' : 'Activar audio MX Azul'}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border backdrop-blur-xl transition-colors ${
-                soundEnabled
-                  ? 'border-white/[0.08] bg-[#141519]/88 text-zinc-100 hover:bg-white/[0.08]'
-                  : 'border-white/[0.06] bg-[#141519]/75 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-300'
-              }`}
-            >
-              {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setInternalResetCameraSignal((n) => n + 1)}
-              title="Resetear cámara"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#141519]/88 text-zinc-300 backdrop-blur-xl transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Empty state overlay */}
       {!buildResult && !isBuilding && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="rounded-xl border border-white/[0.08] bg-[#141519]/88 px-5 py-3 text-sm text-zinc-300 shadow-xl backdrop-blur-xl">
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center px-4">
+          <div className="cf-glass-shell rounded-2xl px-5 py-3 text-sm text-ink-secondary">
             Selecciona una plantilla o carga un archivo para generar tu clicker MX.
           </div>
         </div>
@@ -1205,51 +1436,53 @@ export function Viewport3D({
 
       {/* Mode-specific Contextual Sliders (Exploded / Section) */}
       {viewMode === 'exploded' && (
-        <div className="absolute bottom-16 left-1/2 z-20 flex w-72 max-w-[90%] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 px-4 py-2 shadow-xl backdrop-blur-xl">
-          <Layers className="h-3.5 w-3.5 shrink-0 text-[#FF5C28]" />
-          <div className="flex flex-1 flex-col gap-1">
-            <div className="flex justify-between text-[11px] text-zinc-300">
-              <span>Separación</span>
-              <span className="font-mono tabular-nums text-[#FF5C28]">{explodedPercent}%</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={explodedPercent}
-              onChange={(e) => setExplodedPercent(Number(e.target.value))}
-              className="cf-slider h-[3px] w-full cursor-pointer appearance-none rounded-full bg-[#262830] accent-[#FF5C28]"
-            />
-          </div>
+        <div className="cf-glass-shell cf-pill-in absolute bottom-16 left-1/2 z-20 flex w-72 max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2">
+          <Layers className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+          <SliderField
+            compact
+            className="flex-1"
+            label="Separación"
+            ariaLabel="Separación de vista explotada"
+            valueDisplay={<span className="text-accent">{explodedPercent}%</span>}
+            value={explodedPercent}
+            min={0}
+            max={100}
+            step={1}
+            onChange={setExplodedPercent}
+            testId="exploded-slider"
+          />
         </div>
       )}
 
       {viewMode === 'section' && (
-        <div className="absolute bottom-16 left-1/2 z-20 flex w-80 max-w-[92%] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 px-4 py-2 shadow-xl backdrop-blur-xl">
-          <Scissors className="h-3.5 w-3.5 shrink-0 text-[#FF5C28]" />
-          <div className="flex flex-1 flex-col gap-1">
-            <div className="flex justify-between text-[11px] text-zinc-300">
-              <span>Plano de corte X</span>
-              <span className="font-mono tabular-nums text-[#FF5C28]">
-                {sectionOffsetMm >= 0 ? `+${sectionOffsetMm.toFixed(1)}` : sectionOffsetMm.toFixed(1)}{' '}
+        <div className="cf-glass-shell cf-pill-in absolute bottom-16 left-1/2 z-20 flex w-80 max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2">
+          <Scissors className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+          <SliderField
+            compact
+            className="flex-1"
+            label="Plano de corte X"
+            ariaLabel="Posición del plano de corte en eje X"
+            valueDisplay={
+              <span className="text-accent">
+                {sectionOffsetMm >= 0
+                  ? `+${sectionOffsetMm.toFixed(1)}`
+                  : sectionOffsetMm.toFixed(1)}{' '}
                 mm
               </span>
-            </div>
-            <input
-              type="range"
-              min={-20}
-              max={20}
-              step={0.5}
-              value={sectionOffsetMm}
-              onChange={(e) => setSectionOffsetMm(Number(e.target.value))}
-              className="cf-slider h-[3px] w-full cursor-pointer appearance-none rounded-full bg-[#262830] accent-[#FF5C28]"
-            />
-          </div>
+            }
+            value={sectionOffsetMm}
+            min={-20}
+            max={20}
+            step={0.5}
+            onChange={setSectionOffsetMm}
+            testId="section-slider"
+          />
           <button
             type="button"
             onClick={() => setSectionOffsetMm(0)}
-            className="rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+            aria-label="Centrar plano de corte en 0 mm"
+            title="Centrar plano de corte en 0 mm"
+            className="cursor-pointer rounded-full border border-white/[0.1] bg-white/[0.05] px-2.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-ink transition-colors hover:bg-white/[0.12]"
           >
             0
           </button>
@@ -1257,30 +1490,30 @@ export function Viewport3D({
       )}
 
       {/* Centered Bottom Precision Capsule: Dimensions HUD + "Probar Click" */}
-      <div className="pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full border border-white/[0.08] bg-[#141519]/88 py-1.5 pr-1.5 pl-4 text-[11px] text-zinc-300 shadow-2xl backdrop-blur-xl">
+      <div className="cf-glass-shell pointer-events-auto absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full py-1.5 pr-1.5 pl-4 text-[11px] text-ink">
         <div className="hidden items-center gap-1.5 whitespace-nowrap sm:flex">
-          <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
-          <span className="text-zinc-500">Base</span>
-          <span className="font-mono tabular-nums text-zinc-100">
+          <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" aria-hidden="true" />
+          <span className="text-ink-secondary">Base</span>
+          <span className="font-mono tabular-nums text-ink">
             {baseMetrics
               ? `${baseMetrics.dims.x.toFixed(1)}×${baseMetrics.dims.y.toFixed(1)}×${baseMetrics.dims.z.toFixed(1)}`
               : '—'}
           </span>
         </div>
-        <span className="hidden h-3 w-px bg-white/[0.08] sm:inline-block" />
+        <span className="hidden h-3 w-px bg-white/[0.08] sm:inline-block" aria-hidden="true" />
         <div className="hidden items-center gap-1.5 whitespace-nowrap md:flex">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#FF5C28]" />
-          <span className="text-zinc-500">Tapa</span>
-          <span className="font-mono tabular-nums text-zinc-100">
+          <span className="h-1.5 w-1.5 rounded-full bg-accent" aria-hidden="true" />
+          <span className="text-ink-secondary">Tapa</span>
+          <span className="font-mono tabular-nums text-ink">
             {capMetrics
               ? `${capMetrics.dims.x.toFixed(1)}×${capMetrics.dims.y.toFixed(1)}×${capMetrics.dims.z.toFixed(1)}`
               : '—'}
           </span>
         </div>
-        <span className="hidden h-3 w-px bg-white/[0.08] md:inline-block" />
+        <span className="hidden h-3 w-px bg-white/[0.08] md:inline-block" aria-hidden="true" />
         <div className="flex items-center gap-1 whitespace-nowrap">
-          <span className="text-zinc-500">Clicks</span>
-          <span className="font-mono font-semibold tabular-nums text-zinc-100">{clickCount}</span>
+          <span className="text-ink-secondary">Clicks</span>
+          <span className="font-mono font-semibold tabular-nums text-ink">{clickCount}</span>
         </div>
 
         <button
@@ -1288,9 +1521,14 @@ export function Viewport3D({
           onClick={triggerClick}
           disabled={!buildResult || viewMode === 'plate'}
           aria-label="Probar Click"
-          className="flex shrink-0 items-center gap-1.5 rounded-full bg-[#FF5C28] px-3.5 py-1.5 text-xs font-semibold text-zinc-950 shadow-[0_2px_10px_rgba(255,92,40,0.3)] transition-all hover:bg-[#ff6f42] active:translate-y-0.5 active:shadow-none disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500 disabled:shadow-none"
+          title={
+            viewMode === 'plate'
+              ? 'Disponible en vista Ensamblado, Explotada o Corte'
+              : 'Probar recorrido de 4 mm del switch MX (Espacio)'
+          }
+          className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink shadow-[0_2px_10px_rgba(255,92,40,0.3)] transition-all hover:bg-accent-hover active:translate-y-0.5 active:shadow-none disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-ink-secondary disabled:shadow-none"
         >
-          <MousePointerClick className="h-3.5 w-3.5" />
+          <MousePointerClick className="h-3.5 w-3.5" aria-hidden="true" />
           <span>Probar Click</span>
         </button>
       </div>

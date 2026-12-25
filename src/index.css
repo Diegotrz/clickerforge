@@ -3,20 +3,33 @@
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Smoked Liquid Glass Studio — semantic tokens */
+  --color-canvas: #0B0C0F;
+  --color-surface: rgba(18, 20, 25, 0.78);
+  --color-surface-solid: #14161B;
+  --color-accent: #FF5C28;
+  --color-accent-hover: #FF6F42;
+  --color-accent-ink: #09090B;
+  --color-ink: #F4F4F5;
+  --color-ink-secondary: #A1A1AA;
+  --color-border-subtle: rgba(255, 255, 255, 0.10);
 }
 
 @layer base {
   :root {
     color-scheme: dark;
-    --cf-bg: #0c0d10;
-    --cf-panel: rgba(20, 21, 25, 0.88);
-    --cf-border: rgba(255, 255, 255, 0.08);
-    --cf-divider: rgba(255, 255, 255, 0.06);
-    --cf-text: #f4f4f5;
-    --cf-text-muted: #a1a1aa;
-    --cf-accent: #ff5c28;
-    --cf-accent-hover: #ff6f42;
-    --cf-track: #262830;
+    --cf-bg: #0B0C0F;
+    --cf-surface: rgba(18, 20, 25, 0.78);
+    --cf-surface-solid: #14161B;
+    --cf-border: rgba(255, 255, 255, 0.10);
+    --cf-divider: rgba(255, 255, 255, 0.07);
+    --cf-text: #F4F4F5;
+    --cf-text-muted: #A1A1AA;
+    --cf-accent: #FF5C28;
+    --cf-accent-hover: #FF6F42;
+    --cf-accent-ink: #09090B;
+    --cf-track: #262933;
   }
 
   html,
@@ -37,20 +50,48 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="switch"]:focus-visible {
+    outline: 2px solid var(--cf-accent);
+    outline-offset: 2px;
+  }
 }
 
-/* Superficie de vidrio ahumado grafito */
+/* Smoked Liquid Glass Studio — outer floating containers ONLY (never nest backdrop-filter) */
+.cf-glass-shell,
 .cf-glass {
-  background: rgba(20, 21, 25, 0.88);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.01) 100%),
+    rgba(18, 20, 25, 0.78);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
   box-shadow:
-    0 16px 40px rgba(0, 0, 0, 0.48),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.35),
+    0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
-/* Scrollbars finas grafito */
+/* Active pill / selected surface inside a glass shell (zero nested blur) */
+.cf-glass-pill-active {
+  background: rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    0 1px 2px rgba(0, 0, 0, 0.28);
+}
+
+/* Stable scrollbar gutter to prevent horizontal truncation jitter */
+.cf-scroll {
+  scrollbar-gutter: stable;
+}
+
+/* Fine graphite scrollbars */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
@@ -61,43 +102,52 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.16);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.30);
 }
 
-/* Sliders ultra-delgados de precisión */
+/* Precision ultra-thin sliders with auto-filled accent track */
 input[type="range"].cf-slider {
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
-  height: 3px;
+  height: 4px;
   border-radius: 9999px;
   background: linear-gradient(
     90deg,
-    #ff5c28 0%,
-    #ff5c28 var(--slider-pct, 0%),
-    #262830 var(--slider-pct, 0%),
-    #262830 100%
+    #FF5C28 0%,
+    #FF5C28 var(--slider-pct, 0%),
+    #262933 var(--slider-pct, 0%),
+    #262933 100%
   );
-  outline: none;
   cursor: pointer;
+}
+
+input[type="range"].cf-slider:focus-visible {
+  outline: 2px solid #FF5C28;
+  outline-offset: 4px;
+}
+
+input[type="range"].cf-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 input[type="range"].cf-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   border-radius: 9999px;
-  background: #f4f4f5;
+  background: #F4F4F5;
   border: none;
   box-shadow:
     0 1px 4px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(0, 0, 0, 0.3);
+    0 0 0 1px rgba(0, 0, 0, 0.35);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
@@ -105,37 +155,43 @@ input[type="range"].cf-slider::-webkit-slider-thumb:hover {
   transform: scale(1.15);
   box-shadow:
     0 2px 6px rgba(0, 0, 0, 0.7),
-    0 0 0 3px rgba(255, 92, 40, 0.25);
+    0 0 0 3px rgba(255, 92, 40, 0.28);
 }
 
 input[type="range"].cf-slider::-webkit-slider-thumb:active {
   transform: scale(1.08);
   box-shadow:
     0 1px 3px rgba(0, 0, 0, 0.8),
-    0 0 0 4px rgba(255, 92, 40, 0.35);
+    0 0 0 4px rgba(255, 92, 40, 0.38);
+}
+
+input[type="range"].cf-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px #0B0C0F,
+    0 0 0 4px #FF5C28;
 }
 
 input[type="range"].cf-slider::-moz-range-track {
-  height: 3px;
+  height: 4px;
   border-radius: 9999px;
-  background: #262830;
+  background: #262933;
 }
 
 input[type="range"].cf-slider::-moz-range-progress {
-  height: 3px;
+  height: 4px;
   border-radius: 9999px;
-  background: #ff5c28;
+  background: #FF5C28;
 }
 
 input[type="range"].cf-slider::-moz-range-thumb {
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   border-radius: 9999px;
-  background: #f4f4f5;
+  background: #F4F4F5;
   border: none;
   box-shadow:
     0 1px 4px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(0, 0, 0, 0.3);
+    0 0 0 1px rgba(0, 0, 0, 0.35);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
@@ -143,14 +199,20 @@ input[type="range"].cf-slider::-moz-range-thumb:hover {
   transform: scale(1.15);
   box-shadow:
     0 2px 6px rgba(0, 0, 0, 0.7),
-    0 0 0 3px rgba(255, 92, 40, 0.25);
+    0 0 0 3px rgba(255, 92, 40, 0.28);
 }
 
-/* Selector de color circular minimalista */
+input[type="range"].cf-slider:focus-visible::-moz-range-thumb {
+  box-shadow:
+    0 0 0 2px #0B0C0F,
+    0 0 0 4px #FF5C28;
+}
+
+/* Circular minimalist color picker */
 input[type="color"].cf-color {
   -webkit-appearance: none;
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: none;
   border-radius: 9999px;
   padding: 0;
   cursor: pointer;
@@ -172,55 +234,71 @@ input[type="color"].cf-color::-moz-color-swatch {
   border-radius: 9999px;
 }
 
-/* Interruptor compacto de precisión */
+/* Compact precision toggle switch */
 .cf-toggle {
   position: relative;
   display: inline-flex;
-  height: 18px;
-  width: 32px;
+  height: 20px;
+  width: 36px;
   flex-shrink: 0;
   align-items: center;
   border-radius: 9999px;
-  background-color: #262830;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: #262933;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   transition: background-color 0.15s ease, border-color 0.15s ease;
   cursor: pointer;
 }
 
 .cf-toggle[data-checked="true"] {
-  background-color: #ff5c28;
-  border-color: rgba(255, 92, 40, 0.6);
+  background-color: #FF5C28;
+  border-color: rgba(255, 92, 40, 0.75);
 }
 
 .cf-toggle-thumb {
   display: block;
-  height: 12px;
-  width: 12px;
+  height: 14px;
+  width: 14px;
   border-radius: 9999px;
-  background-color: #f4f4f5;
+  background-color: #F4F4F5;
   transform: translateX(2px);
   transition: transform 0.15s cubic-bezier(0.22, 1, 0.36, 1);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
 .cf-toggle[data-checked="true"] .cf-toggle-thumb {
-  transform: translateX(16px);
+  transform: translateX(18px);
+  background-color: #09090B;
 }
 
-/* Animaciones discretas */
+/* Subtle entry animations */
 @keyframes cf-pill-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -6px) scale(0.98);
+    transform: translateY(6px) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translateY(0) scale(1);
   }
 }
 
 .cf-pill-in {
   animation: cf-pill-in 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes cf-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cf-sheet-in {
+  animation: cf-sheet-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .tabular-nums {

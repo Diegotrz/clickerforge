@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import {
   AlertTriangle,
@@ -22,20 +22,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import {
-  exportClickerZipPack,
-  exportGeometryToBinarySTL,
-  triggerBrowserDownload,
-} from './cad/stlExporter';
 import { DEFAULT_CLICK_GAP_MM, clampTolerances } from './cad/mxLayout';
 import { TOLERANCE_TEST_MINUTES, estimateMinutesK1Max } from './cad/printMetrics';
 import { ColorPauseGuide } from './components/ColorPauseGuide';
 import { Sidebar } from './components/Sidebar';
-import {
-  ToleranceModal,
-  loadTolerancePresets,
-  saveTolerancePresets,
-} from './components/ToleranceModal';
+import { DrawerSheet, SliderField } from './components/ui';
 import { Viewport3D } from './components/Viewport3D';
 import {
   createSampleHeightGrid,
@@ -45,6 +36,7 @@ import {
 import { parseUploadedMeshFile } from './generators/meshFile';
 import { computeMeshTransformSummary, createSampleExternalMesh } from './generators/meshFit';
 import { TEMPLATE_CATALOG } from './generators/templateCatalog';
+import { loadTolerancePresets, saveTolerancePresets } from './utils/tolerancePresets';
 import { CsgWorkerClient } from './workers/csgWorkerClient';
 import {
   DEFAULT_KEYRING,
@@ -64,6 +56,10 @@ import {
   type ViewportViewMode,
   type WorkshopCostConfig,
 } from './types/clicker';
+
+const ToleranceModal = lazy(() => import('./components/ToleranceModal'));
+
+const WORKSHOP_COST_STORAGE_KEY = 'clickerforge_workshop_cost_v1';
 
 const INITIAL_TEMPLATE = TEMPLATE_CATALOG[0];
 
@@ -144,9 +140,57 @@ function meshShapeKey(config: Mesh3DConfig): string {
   return MESH_SHAPE_KEYS.map((key) => config[key]).join('|');
 }
 
-function sliderPctStyle(value: number, min: number, max: number): React.CSSProperties {
-  const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0;
-  return { '--slider-pct': `${pct.toFixed(1)}%` } as React.CSSProperties;
+function loadWorkshopCostConfig(): WorkshopCostConfig {
+  try {
+    const raw = localStorage.getItem(WORKSHOP_COST_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_WORKSHOP_COST };
+    const parsed = JSON.parse(raw) as Partial<WorkshopCostConfig> | null;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_WORKSHOP_COST };
+    const clampNum = (value: unknown, fallback: number, min: number, max: number): number =>
+      typeof value === 'number' && Number.isFinite(value)
+        ? Math.min(max, Math.max(min, value))
+        : fallback;
+    return {
+      filamentPricePerKgQ: clampNum(
+        parsed.filamentPricePerKgQ,
+        DEFAULT_WORKSHOP_COST.filamentPricePerKgQ,
+        0,
+        2000
+      ),
+      switchCostQ: clampNum(parsed.switchCostQ, DEFAULT_WORKSHOP_COST.switchCostQ, 0, 200),
+      keyringCostQ: clampNum(parsed.keyringCostQ, DEFAULT_WORKSHOP_COST.keyringCostQ, 0, 200),
+      infillFactor: clampNum(parsed.infillFactor, DEFAULT_WORKSHOP_COST.infillFactor, 0.2, 1.0),
+      saleMarkupMultiplier: clampNum(
+        parsed.saleMarkupMultiplier,
+        DEFAULT_WORKSHOP_COST.saleMarkupMultiplier,
+        1,
+        20
+      ),
+    };
+  } catch {
+    return { ...DEFAULT_WORKSHOP_COST };
+  }
+}
+
+function saveWorkshopCostConfig(config: WorkshopCostConfig): void {
+  try {
+    localStorage.setItem(WORKSHOP_COST_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // Ignore storage quota or private mode failures
+  }
+}
+
+function getGeometryTriangleCount(geometry: THREE.BufferGeometry | undefined): number {
+  if (!geometry) return 0;
+  const index = geometry.getIndex();
+  if (index) return Math.floor(index.count / 3);
+  const pos = geometry.getAttribute('position');
+  return pos ? Math.floor(pos.count / 3) : 0;
+}
+
+function formatTriangleCount(count: number): string {
+  if (count >= 10000) return `${(count / 1000).toFixed(1)}k`;
+  return count.toLocaleString('en-US');
 }
 
 function sanitizeSlug(raw: string): string {
@@ -191,15 +235,15 @@ export function App() {
   const tolerances = useMemo(() => clampTolerances(toleranceInput), [toleranceInput]);
   const [toleranceModalOpen, setToleranceModalOpen] = useState(false);
 
-  const [costConfig, setCostConfig] = useState<WorkshopCostConfig>(DEFAULT_WORKSHOP_COST);
+  const [costConfig, setCostConfig] = useState<WorkshopCostConfig>(() => loadWorkshopCostConfig());
   const [costExpanded, setCostExpanded] = useState(false);
 
-  // Paneles flotantes (abiertos en desktop >= 1024px)
+  // Paneles flotantes responsivos: <1024 ambos cerrados, 1024–1359 solo izquierdo, >=1360 dual
   const [leftOpen, setLeftOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
   const [rightOpen, setRightOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+    typeof window !== 'undefined' ? window.innerWidth >= 1360 : true
   );
 
   // Datos de entrada para modos Imagen 2.5D y Modelo 3D
@@ -226,11 +270,15 @@ export function App() {
   const keyringCommitTimerRef = useRef<number | null>(null);
   const meshConfigRef = useRef<Mesh3DConfig>(meshConfig);
   const keyringRef = useRef<KeyringConfig>(keyring);
+  const leftOpenRef = useRef<boolean>(leftOpen);
+  const rightOpenRef = useRef<boolean>(rightOpen);
   const imagePreviewRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const meshCounterRef = useRef<number>(1);
   meshConfigRef.current = meshConfig;
   keyringRef.current = keyring;
+  leftOpenRef.current = leftOpen;
+  rightOpenRef.current = rightOpen;
 
   // Los colores se leen al enviar el trabajo: cambiarlos no recalcula la malla
   const liveConfigsRef = useRef({ templateConfig, imageConfig, meshConfig });
@@ -250,25 +298,37 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  // Toggle responsivo: en pantallas estrechas evitar solapar los dos paneles
+  // Exclusión mutua en < 1360px para que los dos docks no compriman el visor 3D
   const handleToggleLeft = useCallback(() => {
-    setLeftOpen((prev) => {
-      const next = !prev;
-      if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
-        setRightOpen(false);
-      }
-      return next;
-    });
+    const next = !leftOpenRef.current;
+    setLeftOpen(next);
+    if (next && typeof window !== 'undefined' && window.innerWidth < 1360) {
+      setRightOpen(false);
+    }
   }, []);
 
   const handleToggleRight = useCallback(() => {
-    setRightOpen((prev) => {
-      const next = !prev;
-      if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
-        setLeftOpen(false);
+    const next = !rightOpenRef.current;
+    setRightOpen(next);
+    if (next && typeof window !== 'undefined' && window.innerWidth < 1360) {
+      setLeftOpen(false);
+    }
+  }, []);
+
+  const handleCloseLeft = useCallback(() => setLeftOpen(false), []);
+  const handleCloseRight = useCallback(() => setRightOpen(false), []);
+  const handleOpenToleranceModal = useCallback(() => setToleranceModalOpen(true), []);
+  const handleCloseToleranceModal = useCallback(() => setToleranceModalOpen(false), []);
+
+  // Evitar ambos docks abiertos si la ventana se estrecha por debajo de 1360px
+  useEffect(() => {
+    const handleResize = () => {
+      if (window.innerWidth < 1360 && leftOpenRef.current && rightOpenRef.current) {
+        setRightOpen(false);
       }
-      return next;
-    });
+    };
+    window.addEventListener('resize', handleResize, { passive: true });
+    return () => window.removeEventListener('resize', handleResize);
   }, []);
 
   // Instanciar Web Worker CSG y limpiar al desmontar
@@ -313,10 +373,14 @@ export function App() {
   );
   useEffect(() => () => sourceMesh.dispose(), [sourceMesh]);
 
-  // Persistir presets personalizados
+  // Persistir presets personalizados y costos de taller
   useEffect(() => {
     saveTolerancePresets(presets);
   }, [presets]);
+
+  useEffect(() => {
+    saveWorkshopCostConfig(costConfig);
+  }, [costConfig]);
 
   // Nombre de proyecto actual para exportaciones
   const projectName = useMemo(() => {
@@ -684,13 +748,17 @@ export function App() {
     [showToast]
   );
 
-  const handleTolerancesChange = useCallback((next: SwitchTolerances) => {
-    setTolerances(next);
-    setActivePresetId('custom-unsaved');
-  }, []);
+  const handleTolerancesChange = useCallback(
+    (next: SwitchTolerances) => {
+      setTolerances(next);
+      setActivePresetId('custom-unsaved');
+      showToast('Tolerancias aplicadas');
+    },
+    [showToast]
+  );
 
   const handleSaveNewPreset = useCallback(
-    (name: string, description: string, tol: SwitchTolerances) => {
+    (name: string, description: string, tol: SwitchTolerances): string => {
       const id = `custom-${Date.now()}`;
       const created: TolerancePreset = {
         id,
@@ -700,8 +768,8 @@ export function App() {
         isBuiltin: false,
       };
       setPresets((prev) => [...prev, created]);
-      setActivePresetId(id);
       showToast(`Preset guardado: ${name}`);
+      return id;
     },
     [showToast]
   );
@@ -718,10 +786,13 @@ export function App() {
     [activePresetId, showToast]
   );
 
-  // Exportaciones STL / ZIP / Test de Tolerancia
-  const handleExportBaseSTL = useCallback(() => {
+  // Exportaciones STL / ZIP / Test de Tolerancia (carga bajo demanda de stlExporter + jszip)
+  const handleExportBaseSTL = useCallback(async () => {
     if (!buildResult) return;
     try {
+      const { exportGeometryToBinarySTL, triggerBrowserDownload } = await import(
+        './cad/stlExporter'
+      );
       const slug = sanitizeSlug(projectName);
       const buffer = exportGeometryToBinarySTL(
         buildResult.baseGeometry,
@@ -735,9 +806,12 @@ export function App() {
     }
   }, [buildResult, projectName, showToast]);
 
-  const handleExportCapSTL = useCallback(() => {
+  const handleExportCapSTL = useCallback(async () => {
     if (!buildResult) return;
     try {
+      const { exportGeometryToBinarySTL, triggerBrowserDownload } = await import(
+        './cad/stlExporter'
+      );
       const slug = sanitizeSlug(projectName);
       const buffer = exportGeometryToBinarySTL(
         buildResult.capGeometry,
@@ -755,6 +829,7 @@ export function App() {
     if (!buildResult || isExportingZip) return;
     setIsExportingZip(true);
     try {
+      const { exportClickerZipPack, triggerBrowserDownload } = await import('./cad/stlExporter');
       const slug = sanitizeSlug(projectName);
       const blob = await exportClickerZipPack(slug, buildResult, tolerances);
       triggerBrowserDownload(blob, `${slug}-pack-k1max.zip`, 'application/zip');
@@ -767,30 +842,58 @@ export function App() {
     }
   }, [buildResult, isExportingZip, projectName, tolerances, showToast]);
 
-  const handleExportToleranceTest = useCallback(async () => {
-    try {
-      // El motor CSG solo se descarga en el hilo principal si se pide el test
-      const { buildToleranceTestPack } = await import('./cad/toleranceTest');
-      const pack = buildToleranceTestPack(tolerances);
-      const buffer = exportGeometryToBinarySTL(
-        pack.combinedGeometry,
-        'ClickerForge 3D - Test Tolerancia MX K1 Max'
-      );
-      triggerBrowserDownload(
-        buffer,
-        'clickerforge-test-tolerancia-mx-k1max.stl',
-        'application/octet-stream'
-      );
-      pack.baseTestGeometry.dispose();
-      pack.stemTestGeometry.dispose();
-      pack.combinedGeometry.dispose();
-      showToast(`Test de Tolerancia (~${TOLERANCE_TEST_MINUTES} min) descargado`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error al generar el test.';
-      setErrorMessage(`Test: ${msg}`);
-      showToast(msg, 'error');
+  const handleExportToleranceTest = useCallback(
+    async (overrideTolerances?: SwitchTolerances) => {
+      try {
+        const activeTol =
+          overrideTolerances && 'socketSizeMm' in overrideTolerances
+            ? clampTolerances(overrideTolerances)
+            : tolerances;
+        // El motor CSG y el exportador STL se cargan en paralelo solo cuando se pide el test
+        const [{ buildToleranceTestPack }, { exportGeometryToBinarySTL, triggerBrowserDownload }] =
+          await Promise.all([import('./cad/toleranceTest'), import('./cad/stlExporter')]);
+        const pack = buildToleranceTestPack(activeTol);
+        const buffer = exportGeometryToBinarySTL(
+          pack.combinedGeometry,
+          'ClickerForge 3D - Test Tolerancia MX K1 Max'
+        );
+        triggerBrowserDownload(
+          buffer,
+          'clickerforge-test-tolerancia-mx-k1max.stl',
+          'application/octet-stream'
+        );
+        pack.baseTestGeometry.dispose();
+        pack.stemTestGeometry.dispose();
+        pack.combinedGeometry.dispose();
+        showToast(`Test de Tolerancia (~${TOLERANCE_TEST_MINUTES} min) descargado`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error al generar el test.';
+        setErrorMessage(`Test: ${msg}`);
+        showToast(msg, 'error');
+      }
+    },
+    [tolerances, showToast]
+  );
+
+  const handleExportToleranceTestDefault = useCallback(() => {
+    void handleExportToleranceTest();
+  }, [handleExportToleranceTest]);
+
+  // Salud CAD en vivo para el dock derecho
+  const meshHealth = useMemo(() => {
+    if (!buildResult) {
+      return { triangles: 0, volumeCm3: 0, warningCount: 0, ready: false };
     }
-  }, [tolerances, showToast]);
+    const triangles =
+      getGeometryTriangleCount(buildResult.baseGeometry) +
+      getGeometryTriangleCount(buildResult.capGeometry);
+    return {
+      triangles,
+      volumeCm3: buildResult.estimatedVolumeCm3,
+      warningCount: buildResult.warnings.length,
+      ready: triangles > 0,
+    };
+  }, [buildResult]);
 
   const warningsKey = buildResult?.warnings.join('|') ?? '';
   const showWarnings =
@@ -798,9 +901,9 @@ export function App() {
     warningsKey !== dismissedWarningsKey;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#0C0D10] text-[#F4F4F5]">
+    <div className="relative h-screen w-screen overflow-hidden bg-canvas text-ink">
       {/* Visor 3D a pantalla completa (Viewport-First) */}
-      <main className="fixed inset-0 z-0 bg-[#0C0D10]">
+      <main className="fixed inset-0 z-0 bg-canvas">
         <Viewport3D
           buildResult={buildResult}
           tolerances={tolerances}
@@ -811,7 +914,8 @@ export function App() {
           baseColorHex={activeBaseColorHex}
           meshLivePreview={meshLivePreview}
           keyringLivePreview={keyringLivePreview}
-          hideTopToolbar={true}
+          leftOpen={leftOpen}
+          rightOpen={rightOpen}
           soundEnabled={soundEnabled}
           onSoundEnabledChange={setSoundEnabled}
           resetCameraSignal={resetCameraSignal}
@@ -821,27 +925,40 @@ export function App() {
       {/* Barra superior flotante de 48px */}
       <header
         data-testid="top-bar"
-        className="cf-glass fixed top-3 right-3 left-3 z-30 flex h-12 items-center justify-between gap-2 rounded-2xl px-2.5 sm:px-3"
+        className="cf-glass-shell fixed top-3 right-3 left-3 z-30 flex h-12 items-center justify-between gap-2 rounded-2xl px-2.5 sm:px-3"
       >
         {/* Izquierda: Marca + pill segmentado de modo */}
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex shrink-0 items-center gap-2">
             <span
-              className="flex h-6 w-6 items-center justify-center rounded-md bg-[#FF5C28] text-white shadow-sm"
+              className="flex h-6 w-6 items-center justify-center rounded-md bg-accent text-accent-ink shadow-sm"
               aria-hidden="true"
             >
               <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none">
-                <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.8" />
-                <path d="M8 5.4v5.2M5.4 8h5.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                <rect
+                  x="2.5"
+                  y="2.5"
+                  width="11"
+                  height="11"
+                  rx="2.5"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                />
+                <path
+                  d="M8 5.4v5.2M5.4 8h5.2"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                />
               </svg>
             </span>
-            <span className="hidden text-[13px] font-semibold tracking-tight text-[#F4F4F5] md:inline">
+            <span className="hidden text-[13px] font-semibold tracking-tight text-ink md:inline">
               ClickerForge
             </span>
           </div>
 
           <div
-            className="flex items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.06]"
+            className="flex items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.07]"
             role="tablist"
             aria-label="Modo de diseño"
           >
@@ -854,12 +971,14 @@ export function App() {
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  aria-label={tab.label}
+                  title={tab.label}
                   data-testid={`mode-tab-${tab.id}`}
                   onClick={() => setMode(tab.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#F4F4F5] text-[#0C0D10]'
-                      : 'text-zinc-400 hover:text-[#F4F4F5]'
+                      ? 'cf-glass-pill-active font-semibold text-ink'
+                      : 'font-medium text-ink-secondary hover:text-ink'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -870,9 +989,9 @@ export function App() {
           </div>
         </div>
 
-        {/* Centro: Pill segmentado de vistas */}
+        {/* Centro: Pill segmentado de vistas (xl+) */}
         <div
-          className="hidden items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.06] xl:flex"
+          className="hidden items-center gap-0.5 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.07] xl:flex"
           role="tablist"
           aria-label="Modo de vista 3D"
         >
@@ -885,12 +1004,14 @@ export function App() {
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-label={tab.label}
+                title={tab.label}
                 data-testid={`view-tab-${tab.id}`}
                 onClick={() => setViewMode(tab.id)}
-                className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-[10px] px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#FF5C28] text-white'
-                    : 'text-zinc-400 hover:text-[#F4F4F5]'
+                    ? 'bg-accent font-semibold text-accent-ink'
+                    : 'font-medium text-ink-secondary hover:text-ink'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -908,8 +1029,8 @@ export function App() {
           >
             {isBuilding ? (
               <>
-                <Loader2 className="h-3 w-3 animate-spin text-[#FF5C28]" />
-                <span className="text-zinc-300">Procesando</span>
+                <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                <span className="text-ink">Procesando</span>
               </>
             ) : errorMessage ? (
               <>
@@ -919,7 +1040,7 @@ export function App() {
             ) : (
               <>
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                <span className="text-zinc-400">Listo</span>
+                <span className="text-ink-secondary">Listo</span>
               </>
             )}
           </div>
@@ -927,11 +1048,12 @@ export function App() {
           <button
             type="button"
             data-testid="toggle-sound-btn"
+            aria-pressed={soundEnabled}
             onClick={() => setSoundEnabled((v) => !v)}
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
               soundEnabled
-                ? 'text-[#F4F4F5] hover:bg-white/[0.08]'
-                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-300'
+                ? 'text-ink hover:bg-white/[0.08]'
+                : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink'
             }`}
             title={soundEnabled ? 'Silenciar audio MX' : 'Activar audio MX'}
             aria-label={soundEnabled ? 'Silenciar audio MX' : 'Activar audio MX'}
@@ -943,8 +1065,8 @@ export function App() {
             type="button"
             data-testid="reset-camera-btn"
             onClick={() => setResetCameraSignal((n) => n + 1)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
-            title="Restablecer cámara"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-secondary transition-colors hover:bg-white/[0.08] hover:text-ink cursor-pointer"
+            title="Restablecer cámara (R)"
             aria-label="Restablecer cámara"
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -953,8 +1075,8 @@ export function App() {
           <button
             type="button"
             data-testid="topbar-tolerances-btn"
-            onClick={() => setToleranceModalOpen(true)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
+            onClick={handleOpenToleranceModal}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-secondary transition-colors hover:bg-white/[0.08] hover:text-ink cursor-pointer"
             title="Tolerancias MX y presets K1 Max"
             aria-label="Abrir tolerancias MX"
           >
@@ -966,11 +1088,12 @@ export function App() {
           <button
             type="button"
             data-testid="toggle-left-panel-btn"
+            aria-pressed={leftOpen}
             onClick={handleToggleLeft}
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
               leftOpen
-                ? 'bg-white/[0.08] text-[#F4F4F5]'
-                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+                ? 'cf-glass-pill-active text-ink'
+                : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink'
             }`}
             title={leftOpen ? 'Ocultar inspector' : 'Mostrar inspector'}
             aria-label="Alternar panel izquierdo"
@@ -981,11 +1104,12 @@ export function App() {
           <button
             type="button"
             data-testid="toggle-right-panel-btn"
+            aria-pressed={rightOpen}
             onClick={handleToggleRight}
             className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors cursor-pointer ${
               rightOpen
-                ? 'bg-white/[0.08] text-[#F4F4F5]'
-                : 'text-zinc-500 hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+                ? 'cf-glass-pill-active text-ink'
+                : 'text-ink-secondary hover:bg-white/[0.06] hover:text-ink'
             }`}
             title={rightOpen ? 'Ocultar resumen y exportación' : 'Mostrar resumen y exportación'}
             aria-label="Alternar panel derecho"
@@ -996,7 +1120,11 @@ export function App() {
       </header>
 
       {/* Selector compacto de vista en pantallas < xl (centrado bajo topbar) */}
-      <div className="cf-glass fixed top-[68px] left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-xl p-0.5 xl:hidden">
+      <div
+        role="tablist"
+        aria-label="Modo de vista 3D"
+        className="cf-glass-shell fixed top-[68px] left-1/2 z-20 flex -translate-x-1/2 items-center gap-0.5 rounded-xl p-0.5 xl:hidden"
+      >
         {VIEW_TABS.map((tab) => {
           const Icon = tab.icon;
           const active = viewMode === tab.id;
@@ -1004,26 +1132,30 @@ export function App() {
             <button
               key={tab.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => setViewMode(tab.id)}
-              className={`inline-flex items-center gap-1 rounded-[10px] px-2 py-1 text-[10px] font-medium transition-colors cursor-pointer ${
-                active ? 'bg-[#FF5C28] text-white' : 'text-zinc-400 hover:text-[#F4F4F5]'
+              className={`inline-flex items-center gap-1 rounded-[10px] px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
+                active
+                  ? 'bg-accent font-semibold text-accent-ink'
+                  : 'font-medium text-ink-secondary hover:text-ink'
               }`}
               title={tab.label}
               aria-label={tab.label}
             >
-              <Icon className="h-3 w-3 shrink-0" />
+              <Icon className="h-3.5 w-3.5 shrink-0" />
               <span className="hidden sm:inline">{tab.label}</span>
             </button>
           );
         })}
       </div>
 
-      {/* Micro-etiquetas de 1 línea para toast / error / warning */}
+      {/* Micro-etiquetas de 1 línea para toast / error / warning (libres de colisión con barra < xl) */}
       {(toast || errorMessage || showWarnings) && (
-        <div className="pointer-events-none fixed top-[72px] left-1/2 z-40 flex max-w-[min(460px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5">
+        <div className="pointer-events-none fixed top-[112px] left-1/2 z-40 flex max-w-[min(460px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5 xl:top-[72px]">
           {toast && (
             <div
-              className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-medium text-[#F4F4F5]"
+              className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-medium text-ink"
               role="status"
               aria-live="polite"
             >
@@ -1037,13 +1169,16 @@ export function App() {
           )}
 
           {errorMessage && (
-            <div className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full border-rose-500/40 px-3 py-1 text-[11px] text-rose-200">
+            <div
+              role="alert"
+              className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full border-rose-500/40 px-3 py-1 text-[11px] text-rose-200"
+            >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
               <span className="truncate">{errorMessage}</span>
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
-                className="rounded-full p-0.5 text-rose-300 hover:bg-white/[0.08] cursor-pointer"
+                className="rounded-full p-0.5 text-rose-200 hover:bg-white/[0.08] cursor-pointer"
                 aria-label="Cerrar error"
               >
                 <X className="h-3 w-3" />
@@ -1052,18 +1187,18 @@ export function App() {
           )}
 
           {showWarnings && buildResult && !errorMessage && !toast && (
-            <div className="cf-glass pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-zinc-200">
-              <AlertTriangle className="h-3 w-3 shrink-0 text-[#FF5C28]" />
+            <div className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-ink">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-accent" />
               <span className="truncate">{buildResult.warnings[0]}</span>
               {buildResult.warnings.length > 1 && (
-                <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                <span className="shrink-0 font-mono text-[11px] text-ink-secondary">
                   +{buildResult.warnings.length - 1}
                 </span>
               )}
               <button
                 type="button"
                 onClick={() => setDismissedWarningsKey(warningsKey)}
-                className="rounded-full p-0.5 text-zinc-400 hover:bg-white/[0.08] hover:text-[#F4F4F5] cursor-pointer"
+                className="rounded-full p-0.5 text-ink-secondary hover:bg-white/[0.08] hover:text-ink cursor-pointer"
                 aria-label="Ocultar aviso"
               >
                 <X className="h-3 w-3" />
@@ -1073,298 +1208,343 @@ export function App() {
         </div>
       )}
 
-      {/* Panel izquierdo flotante (Inspector) */}
-      {leftOpen && (
-        <div className="cf-glass fixed top-[72px] bottom-3 left-3 z-20 w-[min(308px,calc(100vw-24px))] overflow-hidden rounded-2xl">
-          <Sidebar
-            mode={mode}
-            onModeChange={setMode}
-            templateConfig={templateConfig}
-            onTemplateConfigChange={setTemplateConfig}
-            onSelectTemplate={handleSelectTemplate}
-            imageConfig={imageConfig}
-            onImageConfigChange={setImageConfig}
-            imagePreviewUrl={imagePreviewUrl}
-            onUploadImageFile={handleUploadImageFile}
-            onUseSampleImage={handleUseSampleImage}
-            isDecodingImage={isDecodingImage}
-            meshConfig={meshConfig}
-            meshSummary={meshTransformSummary}
-            onMeshConfigChange={handleMeshConfigChange}
-            onMeshConfigCommitImmediate={handleMeshConfigCommitImmediate}
-            onMeshSliderStart={handleMeshSliderStart}
-            onMeshSliderCommit={handleMeshSliderCommit}
-            onUploadMeshFile={handleUploadMeshFile}
-            onUseSampleMesh={handleUseSampleMesh}
-            isLoadingMesh={isLoadingMesh}
-            keyring={keyring}
-            onKeyringChange={handleKeyringChange}
-            onKeyringCommitImmediate={handleKeyringCommitImmediate}
-            onKeyringSliderStart={handleKeyringSliderStart}
-            onKeyringSliderCommit={handleKeyringSliderCommit}
-            tolerances={tolerances}
-            activePresetName={activePresetName}
-            onOpenToleranceModal={() => setToleranceModalOpen(true)}
-            onExportToleranceTest={handleExportToleranceTest}
-          />
-        </div>
-      )}
+      {/* Panel izquierdo flotante / Bottom Sheet en móvil (Inspector) */}
+      <DrawerSheet
+        open={leftOpen}
+        onClose={handleCloseLeft}
+        side="left"
+        title="Inspector"
+        desktopWidthClass="md:w-[320px]"
+        testId="left-drawer"
+      >
+        <Sidebar
+          mode={mode}
+          onModeChange={setMode}
+          templateConfig={templateConfig}
+          onTemplateConfigChange={setTemplateConfig}
+          onSelectTemplate={handleSelectTemplate}
+          imageConfig={imageConfig}
+          onImageConfigChange={setImageConfig}
+          imagePreviewUrl={imagePreviewUrl}
+          onUploadImageFile={handleUploadImageFile}
+          onUseSampleImage={handleUseSampleImage}
+          isDecodingImage={isDecodingImage}
+          meshConfig={meshConfig}
+          meshSummary={meshTransformSummary}
+          onMeshConfigChange={handleMeshConfigChange}
+          onMeshConfigCommitImmediate={handleMeshConfigCommitImmediate}
+          onMeshSliderStart={handleMeshSliderStart}
+          onMeshSliderCommit={handleMeshSliderCommit}
+          onUploadMeshFile={handleUploadMeshFile}
+          onUseSampleMesh={handleUseSampleMesh}
+          isLoadingMesh={isLoadingMesh}
+          keyring={keyring}
+          onKeyringChange={handleKeyringChange}
+          onKeyringCommitImmediate={handleKeyringCommitImmediate}
+          onKeyringSliderStart={handleKeyringSliderStart}
+          onKeyringSliderCommit={handleKeyringSliderCommit}
+          tolerances={tolerances}
+          activePresetName={activePresetName}
+          onOpenToleranceModal={handleOpenToleranceModal}
+          onExportToleranceTest={handleExportToleranceTestDefault}
+        />
+      </DrawerSheet>
 
-      {/* Panel derecho flotante (Resumen, Pausas M600 y Exportación) */}
-      {rightOpen && (
-        <aside
-          data-testid="right-dock"
-          className="cf-glass fixed top-[72px] right-3 bottom-3 z-20 flex w-[min(280px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl"
-        >
-          <div className="flex-1 overflow-y-auto px-4 py-3.5 divide-y divide-white/[0.06]">
-            {/* Resumen Taller 3D */}
-            <section className="space-y-3 pb-3.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[11px] font-semibold tracking-wider text-zinc-300 uppercase">
-                  Taller 3D
-                </h2>
-                <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                  {Math.round(costConfig.infillFactor * 100)}% rell.
+      {/* Panel derecho flotante de altura adaptativa / Bottom Sheet en móvil (Taller y Exportación) */}
+      <DrawerSheet
+        open={rightOpen}
+        onClose={handleCloseRight}
+        side="right"
+        title="Taller y Exportación"
+        desktopWidthClass="md:w-[292px]"
+        adaptiveDesktopHeight={true}
+        testId="right-dock"
+      >
+        <div className="cf-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3.5 divide-y divide-white/[0.06]">
+          {/* Resumen Taller 3D */}
+          <section className="space-y-3 pb-3.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[11px] font-semibold tracking-wider text-ink uppercase">
+                Taller 3D
+              </h2>
+              <span className="font-mono text-[11px] text-ink-secondary tabular-nums">
+                {Math.round(costConfig.infillFactor * 100)}% rell.
+              </span>
+            </div>
+
+            {/* Grilla compacta de 3 métricas con divisores hairline */}
+            <div className="grid grid-cols-3 divide-x divide-white/[0.06]">
+              <div className="pr-2">
+                <span className="block text-[11px] text-ink-secondary">PLA</span>
+                <span className="font-mono text-[13px] font-semibold text-ink tabular-nums whitespace-nowrap">
+                  {workshopEstimate.gramsPLA.toFixed(1)}
+                  <span className="ml-0.5 text-[11px] font-normal text-ink-secondary">g</span>
                 </span>
               </div>
-
-              {/* Grilla compacta de 3 métricas con divisores hairline */}
-              <div className="grid grid-cols-3 divide-x divide-white/[0.06]">
-                <div className="pr-2">
-                  <span className="block text-[10px] text-zinc-500">PLA</span>
-                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
-                    {workshopEstimate.gramsPLA.toFixed(1)}
-                    <span className="ml-0.5 text-[10px] font-normal text-zinc-500">g</span>
-                  </span>
-                </div>
-                <div className="px-2">
-                  <span className="block text-[10px] text-zinc-500">K1 Max</span>
-                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
-                    {formatDuration(workshopEstimate.estimatedMinutesK1Max)}
-                  </span>
-                </div>
-                <div className="pl-2">
-                  <span className="block text-[10px] text-zinc-500">Costo</span>
-                  <span className="font-mono text-[13px] font-semibold text-[#F4F4F5] tabular-nums">
-                    Q{workshopEstimate.totalCostQ.toFixed(0)}
-                  </span>
-                </div>
-              </div>
-
-              {/* Fila destacada Precio sugerido */}
-              <div className="flex items-baseline justify-between border-t border-white/[0.06] pt-2.5">
-                <span className="text-[11px] text-zinc-400">
-                  Precio sugerido{' '}
-                  <span className="font-mono text-[10px] text-zinc-500">
-                    ×{costConfig.saleMarkupMultiplier.toFixed(1)}
-                  </span>
-                </span>
-                <span className="font-mono text-base font-semibold text-[#F4F4F5] tabular-nums">
-                  Q {workshopEstimate.suggestedPriceQ.toFixed(2)}
+              <div className="px-2">
+                <span className="block text-[11px] text-ink-secondary">K1 Max</span>
+                <span className="font-mono text-[13px] font-semibold text-ink tabular-nums whitespace-nowrap">
+                  {formatDuration(workshopEstimate.estimatedMinutesK1Max)}
                 </span>
               </div>
+              <div className="pl-2">
+                <span className="block text-[11px] text-ink-secondary">Costo</span>
+                <span className="font-mono text-[13px] font-semibold text-ink tabular-nums whitespace-nowrap">
+                  Q {workshopEstimate.totalCostQ.toFixed(2)}
+                </span>
+              </div>
+            </div>
 
-              {/* Botón colapsable Editar costos */}
-              <button
-                type="button"
-                data-testid="toggle-cost-editor"
-                onClick={() => setCostExpanded((v) => !v)}
-                className="flex w-full items-center justify-between pt-1 text-[11px] font-medium text-zinc-400 transition-colors hover:text-[#F4F4F5] cursor-pointer"
-              >
-                <span>Editar costos</span>
-                {costExpanded ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
+            {/* Fila destacada Precio sugerido */}
+            <div className="flex items-baseline justify-between border-t border-white/[0.06] pt-2.5">
+              <span className="text-[11px] text-ink-secondary">
+                Precio sugerido{' '}
+                <span className="font-mono text-[11px] text-ink-secondary">
+                  ×{costConfig.saleMarkupMultiplier.toFixed(1)}
+                </span>
+              </span>
+              <span className="font-mono text-base font-semibold text-ink tabular-nums whitespace-nowrap">
+                Q {workshopEstimate.suggestedPriceQ.toFixed(2)}
+              </span>
+            </div>
 
-              {costExpanded && (
-                <div className="space-y-3 border-t border-white/[0.06] pt-2.5 text-[11px]">
-                  <div className="space-y-1 text-[10px] text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>Filamento PLA</span>
-                      <span className="font-mono text-zinc-200 tabular-nums">
-                        Q {workshopEstimate.filamentCostQ.toFixed(2)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Switch MX azul</span>
-                      <span className="font-mono text-zinc-200 tabular-nums">
-                        Q {workshopEstimate.switchCostQ.toFixed(2)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Argolla metálica</span>
-                      <span className="font-mono text-zinc-200 tabular-nums">
-                        Q {workshopEstimate.keyringCostQ.toFixed(2)}
-                      </span>
-                    </div>
+            {/* Botón colapsable Editar costos */}
+            <button
+              type="button"
+              data-testid="toggle-cost-editor"
+              aria-expanded={costExpanded}
+              onClick={() => setCostExpanded((v) => !v)}
+              className="flex w-full items-center justify-between pt-1 text-[11px] font-medium text-ink-secondary transition-colors hover:text-ink cursor-pointer"
+            >
+              <span>Editar costos</span>
+              {costExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {costExpanded && (
+              <div className="space-y-3 border-t border-white/[0.06] pt-2.5 text-[11px]">
+                <div className="space-y-1 text-[11px] text-ink-secondary">
+                  <div className="flex justify-between">
+                    <span>Filamento PLA</span>
+                    <span className="font-mono text-ink tabular-nums">
+                      Q {workshopEstimate.filamentCostQ.toFixed(2)}
+                    </span>
                   </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1">
-                      <span className="block text-[10px] text-zinc-500">PLA/kg (Q)</span>
-                      <input
-                        type="number"
-                        min={50}
-                        max={800}
-                        step={5}
-                        value={costConfig.filamentPricePerKgQ}
-                        onChange={(e) =>
-                          setCostConfig((c) => ({
-                            ...c,
-                            filamentPricePerKgQ: Math.max(0, parseFloat(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[10px] text-zinc-500">Switch (Q)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={50}
-                        step={0.25}
-                        value={costConfig.switchCostQ}
-                        onChange={(e) =>
-                          setCostConfig((c) => ({
-                            ...c,
-                            switchCostQ: Math.max(0, parseFloat(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[10px] text-zinc-500">Argolla (Q)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={30}
-                        step={0.25}
-                        value={costConfig.keyringCostQ}
-                        onChange={(e) =>
-                          setCostConfig((c) => ({
-                            ...c,
-                            keyringCostQ: Math.max(0, parseFloat(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[10px] text-zinc-500">Margen (×)</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={10}
-                        step={0.25}
-                        value={costConfig.saleMarkupMultiplier}
-                        onChange={(e) =>
-                          setCostConfig((c) => ({
-                            ...c,
-                            saleMarkupMultiplier: Math.max(1, parseFloat(e.target.value) || 1),
-                          }))
-                        }
-                        className="w-full rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-[#F4F4F5] focus:border-[#FF5C28] focus:outline-none"
-                      />
-                    </label>
+                  <div className="flex justify-between">
+                    <span>Switch MX azul</span>
+                    <span className="font-mono text-ink tabular-nums">
+                      Q {workshopEstimate.switchCostQ.toFixed(2)}
+                    </span>
                   </div>
+                  <div className="flex justify-between">
+                    <span>Argolla metálica</span>
+                    <span className="font-mono text-ink tabular-nums">
+                      Q {workshopEstimate.keyringCostQ.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
 
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[10px]">
-                      <span className="text-zinc-500">Relleno (infill)</span>
-                      <span className="font-mono text-[#F4F4F5] tabular-nums">
-                        {Math.round(costConfig.infillFactor * 100)}%
-                      </span>
-                    </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-ink-secondary">PLA/kg (Q)</span>
                     <input
-                      type="range"
-                      className="cf-slider"
-                      style={sliderPctStyle(costConfig.infillFactor, 0.2, 1.0)}
-                      min={0.2}
-                      max={1.0}
-                      step={0.05}
-                      value={costConfig.infillFactor}
+                      type="number"
+                      min={50}
+                      max={800}
+                      step={5}
+                      value={costConfig.filamentPricePerKgQ}
                       onChange={(e) =>
                         setCostConfig((c) => ({
                           ...c,
-                          infillFactor: parseFloat(e.target.value),
+                          filamentPricePerKgQ: Math.max(0, parseFloat(e.target.value) || 0),
                         }))
                       }
+                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
                     />
-                  </div>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-ink-secondary">Switch (Q)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      step={0.25}
+                      value={costConfig.switchCostQ}
+                      onChange={(e) =>
+                        setCostConfig((c) => ({
+                          ...c,
+                          switchCostQ: Math.max(0, parseFloat(e.target.value) || 0),
+                        }))
+                      }
+                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-ink-secondary">Argolla (Q)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      step={0.25}
+                      value={costConfig.keyringCostQ}
+                      onChange={(e) =>
+                        setCostConfig((c) => ({
+                          ...c,
+                          keyringCostQ: Math.max(0, parseFloat(e.target.value) || 0),
+                        }))
+                      }
+                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11px] text-ink-secondary">Margen (×)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      step={0.25}
+                      value={costConfig.saleMarkupMultiplier}
+                      onChange={(e) =>
+                        setCostConfig((c) => ({
+                          ...c,
+                          saleMarkupMultiplier: Math.max(1, parseFloat(e.target.value) || 1),
+                        }))
+                      }
+                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                    />
+                  </label>
                 </div>
-              )}
-            </section>
 
-            {/* Guía de Pausas M600 */}
-            <div className="pt-3.5">
-              <ColorPauseGuide
-                colorLayers={buildResult?.colorLayers ?? []}
-                layerHeightMm={tolerances.layerHeightMm}
-              />
+                <SliderField
+                  label="Relleno (infill)"
+                  valueDisplay={`${Math.round(costConfig.infillFactor * 100)}%`}
+                  min={0.2}
+                  max={1.0}
+                  step={0.05}
+                  value={costConfig.infillFactor}
+                  compact
+                  testId="infill-slider"
+                  onChange={(val) =>
+                    setCostConfig((c) => ({
+                      ...c,
+                      infillFactor: val,
+                    }))
+                  }
+                />
+              </div>
+            )}
+          </section>
+
+          {/* Guía de Pausas M600 */}
+          <div className="pt-3.5">
+            <ColorPauseGuide
+              colorLayers={buildResult?.colorLayers ?? []}
+              layerHeightMm={tolerances.layerHeightMm}
+            />
+          </div>
+        </div>
+
+        {/* Estado CAD + Exportación fija abajo */}
+        <div className="shrink-0 space-y-2 border-t border-white/[0.08] p-3">
+          {/* Mesh Status micro-row */}
+          <div
+            data-testid="mesh-status-row"
+            className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 ring-1 ring-white/[0.06]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-ink-secondary tabular-nums">
+              <span className="truncate text-ink">
+                {meshHealth.ready ? `${formatTriangleCount(meshHealth.triangles)} tris` : '— tris'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="shrink-0">{meshHealth.volumeCm3.toFixed(1)} cm³</span>
             </div>
+
+            {isBuilding ? (
+              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ink-secondary">
+                <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                CSG
+              </span>
+            ) : meshHealth.warningCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => setDismissedWarningsKey('')}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent ring-1 ring-accent/30 transition-colors hover:bg-accent/25 cursor-pointer"
+                title={buildResult?.warnings.join(' · ')}
+              >
+                <AlertTriangle className="h-3 w-3" />
+                {meshHealth.warningCount}{' '}
+                {meshHealth.warningCount === 1 ? 'aviso' : 'avisos'}
+              </button>
+            ) : meshHealth.ready ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/25">
+                <CheckCircle2 className="h-3 w-3" />
+                Válida
+              </span>
+            ) : (
+              <span className="shrink-0 text-[11px] text-ink-secondary">Sin malla</span>
+            )}
           </div>
 
-          {/* Exportación fija abajo */}
-          <div className="shrink-0 space-y-2 border-t border-white/[0.06] p-3">
+          <button
+            type="button"
+            data-testid="export-zip-btn"
+            onClick={handleExportZip}
+            disabled={!buildResult || isBuilding || isExportingZip}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-3 py-2.5 text-xs font-semibold text-accent-ink shadow-lg shadow-accent/15 transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+          >
+            {isExportingZip ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Archive className="h-3.5 w-3.5" />
+            )}
+            Descargar Pack (.ZIP)
+          </button>
+
+          <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
-              data-testid="export-zip-btn"
-              onClick={handleExportZip}
-              disabled={!buildResult || isBuilding || isExportingZip}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF5C28] px-3 py-2.5 text-xs font-semibold text-white shadow-lg shadow-[#FF5C28]/15 transition-colors hover:bg-[#FF6F42] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              data-testid="export-base-stl-btn"
+              onClick={handleExportBaseSTL}
+              disabled={!buildResult || isBuilding}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
             >
-              {isExportingZip ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Archive className="h-3.5 w-3.5" />
-              )}
-              Descargar Pack (.ZIP)
+              <Download className="h-3 w-3 text-ink-secondary" />
+              Base .STL
             </button>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                data-testid="export-base-stl-btn"
-                onClick={handleExportBaseSTL}
-                disabled={!buildResult || isBuilding}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
-              >
-                <Download className="h-3 w-3 text-zinc-400" />
-                Base .STL
-              </button>
-              <button
-                type="button"
-                data-testid="export-cap-stl-btn"
-                onClick={handleExportCapSTL}
-                disabled={!buildResult || isBuilding}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
-              >
-                <Download className="h-3 w-3 text-zinc-400" />
-                Tapa .STL
-              </button>
-            </div>
+            <button
+              type="button"
+              data-testid="export-cap-stl-btn"
+              onClick={handleExportCapSTL}
+              disabled={!buildResult || isBuilding}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+            >
+              <Download className="h-3 w-3 text-ink-secondary" />
+              Tapa .STL
+            </button>
           </div>
-        </aside>
-      )}
+        </div>
+      </DrawerSheet>
 
-      {/* Modal de Tolerancias MX & Presets */}
-      <ToleranceModal
-        open={toleranceModalOpen}
-        onClose={() => setToleranceModalOpen(false)}
-        tolerances={toleranceInput}
-        presets={presets}
-        activePresetId={activePresetId}
-        onSelectPreset={handleSelectPreset}
-        onTolerancesChange={handleTolerancesChange}
-        onSaveNewPreset={handleSaveNewPreset}
-        onDeletePreset={handleDeletePreset}
-        onExportToleranceTest={handleExportToleranceTest}
-      />
+      {/* Modal de Tolerancias MX & Presets (cargado bajo demanda con React.lazy) */}
+      {toleranceModalOpen && (
+        <Suspense fallback={null}>
+          <ToleranceModal
+            open={toleranceModalOpen}
+            onClose={handleCloseToleranceModal}
+            tolerances={toleranceInput}
+            presets={presets}
+            activePresetId={activePresetId}
+            onSelectPreset={handleSelectPreset}
+            onTolerancesChange={handleTolerancesChange}
+            onSaveNewPreset={handleSaveNewPreset}
+            onDeletePreset={handleDeletePreset}
+            onExportToleranceTest={handleExportToleranceTest}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
