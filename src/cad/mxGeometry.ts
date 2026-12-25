@@ -1,14 +1,14 @@
 import * as THREE from 'three';
-import type { KeyringAnchors, KeyringConfig, SwitchTolerances } from '../types/clicker';
+import type { KeyringAnchors, KeyringConfig, MagnetConfig, SwitchTolerances } from '../types/clicker';
+import { csgSubtract } from './csgOps';
 import { carveClosed, carveFlatFace, type Cavity } from './figureCarver';
 import { geometryFromPositions, mergeGeometriesClean, normalizeGeometryForCSG, positionsOf } from './geometryOps';
 import { TriangleSink, circleLoop, crossLoop, roundedRectLoop, type Loop } from './loopMesh';
 import { SolidProbe } from './meshAudit';
 import { cleanSoup } from './meshClean';
+import { concatPositions, splitShells } from './meshShells';
 import {
-  CAP_POCKET_CHAMFER_MM,
   CAP_POCKET_RIM_MM,
-  CAP_POCKET_ROOF_MM,
   CAP_POCKET_SHOULDER_MM,
   CAP_STEM_COLLAR_MM,
   FIGURE_CAP_POCKET_DEPTH_MM,
@@ -20,6 +20,7 @@ import {
   getBaseHeightMm,
   getCapCavitySlabs,
   getCapPocketDepthMm,
+  getChamberDepthMm,
   getHiddenBaseHeightMm,
   getHiddenPocketDepthMm,
   getHiddenPocketSizeMm,
@@ -185,33 +186,77 @@ function emitCrossSlot(sink: TriangleSink, tolerances: SwitchTolerances, mouthZ:
   return mouth;
 }
 
+function getCapRoofMetrics(
+  tolerances: SwitchTolerances,
+  pocketDepthMm: number,
+  selfSupportingRoof: boolean,
+): { shoulderZ: number; apexZ: number; stemRadius: number; collarRadius: number } {
+  const stemRadius = getStemRadiusMm(tolerances);
+  const collarRadius = stemRadius + CAP_STEM_COLLAR_MM;
+  if (!selfSupportingRoof) {
+    return { shoulderZ: pocketDepthMm, apexZ: pocketDepthMm, stemRadius, collarRadius };
+  }
+  const shoulderZ = Math.max(3.6, pocketDepthMm - 2.2);
+  const run = Math.max(0.2, CAP_POCKET_SHOULDER_MM / 2 - collarRadius);
+  return { shoulderZ, apexZ: shoulderZ + run, stemRadius, collarRadius };
+}
+
+function alignedCircleLoop(radius: number): Loop {
+  // 24 vértices CCW desde -PI/2 emparejados con los 4 cuadrantes de `roundedRectLoop(..., 5)`
+  // sin los casi-duplicados de 0.02 mm que abren aristas en cortes CSG.
+  const out: Array<[number, number]> = [];
+  const corners = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+  for (const start of corners) {
+    for (let i = 0; i < 6; i++) {
+      const a = start + ((i + 0.5) / 6) * (Math.PI / 2);
+      out.push([Math.cos(a) * radius, Math.sin(a) * radius]);
+    }
+  }
+  return out;
+}
+
 /**
- * Interior de la tapa como una sola superficie: bolsillo de la carcasa, techo a 45°, poste con
- * collar y ranura `+`. El poste nace en Z = 0, sobre la cama, y su boca descansa sobre la
- * carcasa del switch. Con `overshootMm > 0` devuelve el cortador CSG equivalente.
+ * Interior de la tapa como una sola superficie: bolsillo de la carcasa, techo a 45° (o plano si
+ * `selfSupportingRoof = false`), poste con collar y ranura `+`. El poste nace en Z = 0, sobre la
+ * cama, y su boca descansa sobre la carcasa del switch. Con `overshootMm > 0` devuelve el cortador
+ * CSG equivalente.
  */
 export function buildCapCavitySurface(
   tolerances: SwitchTolerances,
   pocketDepthMm: number,
   overshootMm = 0,
+  selfSupportingRoof = true,
 ): Float32Array {
   const sink = new TriangleSink();
   sink.flipped = overshootMm > 0;
   const mouthZ = -Math.max(0, overshootMm);
-  const shoulderZ = pocketDepthMm - CAP_POCKET_CHAMFER_MM;
   const rim = capCavityRim();
   const shoulder = roundedRectLoop(CAP_POCKET_SHOULDER_MM, CAP_POCKET_SHOULDER_MM, 1.4);
-  const roof = roundedRectLoop(CAP_POCKET_ROOF_MM, CAP_POCKET_ROOF_MM, 1.2);
-  const stemRadius = getStemRadiusMm(tolerances);
-  const post = circleLoop(stemRadius);
-  const collar = circleLoop(stemRadius + CAP_STEM_COLLAR_MM);
+  const { shoulderZ, apexZ, stemRadius, collarRadius } = getCapRoofMetrics(
+    tolerances,
+    pocketDepthMm,
+    selfSupportingRoof,
+  );
 
   if (overshootMm > 0) sink.wall(rim, mouthZ, rim, 0, 'in');
-  sink.wall(rim, 0, shoulder, shoulderZ, 'in');
-  sink.wall(shoulder, shoulderZ, roof, pocketDepthMm, 'in');
-  sink.flat([roof, collar], pocketDepthMm, false);
-  sink.wall(post, mouthZ, post, pocketDepthMm - CAP_STEM_COLLAR_MM, 'out');
-  sink.wall(post, pocketDepthMm - CAP_STEM_COLLAR_MM, collar, pocketDepthMm, 'out');
+
+  let post: Loop;
+  if (selfSupportingRoof) {
+    post = alignedCircleLoop(stemRadius);
+    const collar = alignedCircleLoop(collarRadius);
+    sink.wall(rim, 0, shoulder, shoulderZ, 'in');
+    sink.wall(shoulder, shoulderZ, collar, apexZ, 'in');
+    sink.wall(post, mouthZ, post, apexZ - CAP_STEM_COLLAR_MM, 'out');
+    sink.wall(post, apexZ - CAP_STEM_COLLAR_MM, collar, apexZ, 'out');
+  } else {
+    post = circleLoop(stemRadius);
+    const collar = circleLoop(collarRadius);
+    sink.wall(rim, 0, shoulder, pocketDepthMm, 'in');
+    sink.flat([shoulder, collar], pocketDepthMm, false);
+    sink.wall(post, mouthZ, post, pocketDepthMm - CAP_STEM_COLLAR_MM, 'out');
+    sink.wall(post, pocketDepthMm - CAP_STEM_COLLAR_MM, collar, pocketDepthMm, 'out');
+  }
+
   const mouth = emitCrossSlot(sink, tolerances, mouthZ, tolerances.stemDepthMm);
   if (overshootMm > 0) {
     // Tapas inferiores del cortador: el anillo del bolsillo y la propia cruz
@@ -242,20 +287,28 @@ export function createCapCavity(
   tolerances: SwitchTolerances,
   pocketDepthMm = getCapPocketDepthMm(tolerances),
   bottomZ = 0,
+  selfSupportingRoof = true,
 ): Cavity {
   const lift = (pos: Float32Array): Float32Array => {
     for (let i = 2; i < pos.length; i += 3) pos[i] += bottomZ;
     return pos;
   };
+  const { shoulderZ, apexZ } = getCapRoofMetrics(tolerances, pocketDepthMm, selfSupportingRoof);
+  const slabs = selfSupportingRoof
+    ? [
+        { zMin: bottomZ, zMax: shoulderZ + bottomZ, halfSizeMm: CAP_POCKET_RIM_MM / 2, cornerRadiusMm: 1.6 },
+        { zMin: shoulderZ + bottomZ, zMax: apexZ + bottomZ, halfSizeMm: CAP_POCKET_SHOULDER_MM / 2, cornerRadiusMm: 1.4 },
+      ]
+    : getCapCavitySlabs(pocketDepthMm).map((s) => ({
+        ...s,
+        zMin: s.zMin + bottomZ,
+        zMax: s.zMax + bottomZ,
+      }));
   return {
     rim: capCavityRim(),
-    surface: lift(buildCapCavitySurface(tolerances, pocketDepthMm, 0)),
-    closed: lift(buildCapCavitySurface(tolerances, pocketDepthMm, CAP_CUTTER_OVERSHOOT_MM)),
-    slabs: getCapCavitySlabs(pocketDepthMm).map((s) => ({
-      ...s,
-      zMin: s.zMin + bottomZ,
-      zMax: s.zMax + bottomZ,
-    })),
+    surface: lift(buildCapCavitySurface(tolerances, pocketDepthMm, 0, selfSupportingRoof)),
+    closed: lift(buildCapCavitySurface(tolerances, pocketDepthMm, CAP_CUTTER_OVERSHOOT_MM, selfSupportingRoof)),
+    slabs,
   };
 }
 
@@ -406,16 +459,222 @@ function groundedSolid(source: THREE.BufferGeometry): THREE.BufferGeometry {
   return solid;
 }
 
+const PIN_CHAMBER_HALF_MM = 6.3;
+const MAGNET_MIN_WALL_MM = 0.8;
+const MAGNET_OUTER_WALL_MM = 1.0;
+
+function overlapsAnyPinChamber(mx: number, my: number, r: number, positions: number[]): boolean {
+  for (const sx of positions) {
+    const cx = Math.max(sx - PIN_CHAMBER_HALF_MM, Math.min(mx, sx + PIN_CHAMBER_HALF_MM));
+    const cy = Math.max(-PIN_CHAMBER_HALF_MM, Math.min(my, PIN_CHAMBER_HALF_MM));
+    const dx = mx - cx;
+    const dy = my - cy;
+    if (dx * dx + dy * dy < r * r - 1e-6) return true;
+  }
+  return false;
+}
+
+function isInsideAnyPinChamber(px: number, py: number, positions: number[]): boolean {
+  return positions.some(
+    (sx) => Math.abs(px - sx) <= PIN_CHAMBER_HALF_MM + 1e-6 && Math.abs(py) <= PIN_CHAMBER_HALF_MM + 1e-6,
+  );
+}
+
+function hasSolidBottomColumn(probe: SolidProbe, x: number, y: number, minTopZ: number): boolean {
+  const first = probe.column(x, y)[0];
+  return Boolean(first && first[0] <= 0.05 && first[1] >= minTopZ);
+}
+
+function canPlaceSolidMagnetAt(
+  probe: SolidProbe,
+  mx: number,
+  my: number,
+  r: number,
+  pocketDepth: number,
+  maxZ: number,
+  positions: number[],
+): boolean {
+  if (overlapsAnyPinChamber(mx, my, r, positions)) return false;
+  const requiredTopZ = pocketDepth + MAGNET_MIN_WALL_MM;
+  // Evita colocar el imán dentro de la argolla lateral (máx. 6.4 mm de alto)
+  const coreTopZ = Math.max(requiredTopZ, Math.min(maxZ - 0.5, 7.0));
+  if (!hasSolidBottomColumn(probe, mx, my, coreTopZ)) return false;
+
+  const samples = 16;
+  for (let i = 0; i < samples; i++) {
+    const a = (i / samples) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    if (!hasSolidBottomColumn(probe, mx + ca * r, my + sa * r, requiredTopZ)) return false;
+
+    const wx = mx + ca * (r + MAGNET_OUTER_WALL_MM);
+    const wy = my + sa * (r + MAGNET_OUTER_WALL_MM);
+    if (!isInsideAnyPinChamber(wx, wy, positions) && !hasSolidBottomColumn(probe, wx, wy, requiredTopZ)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Resta uno o dos bolsillos cilíndricos en Z = 0 para imanes de neodimio en la base.
+ * En bases amplias desplaza el bolsillo fuera de la cámara de pines si no cabe con pared >= 0.8 mm;
+ * en bases Multi-Switch intenta 2 imanes simétricos en los extremos antes de alinearlos bajo los
+ * switches exteriores. Devuelve advertencias en español solo si la pared restante bajo pines < 0.8 mm.
+ */
+export function applyMagnetPocketToBase(
+  baseGeometry: THREE.BufferGeometry,
+  tolerances: SwitchTolerances,
+  magnet: MagnetConfig | undefined,
+  options?: {
+    switchStyle?: 'hidden' | 'compact';
+    clickGapMm?: number;
+    switchPositionsX?: number[];
+  },
+): { geometry: THREE.BufferGeometry; warnings: string[] } {
+  if (!magnet?.enabled) {
+    return { geometry: baseGeometry, warnings: [] };
+  }
+
+  baseGeometry.computeBoundingBox();
+  const maxZ = baseGeometry.boundingBox?.max.z ?? 0;
+  const positions = options?.switchPositionsX?.length ? options.switchPositionsX : [0];
+  const isHidden = options?.switchStyle === 'hidden';
+  const hiddenPocketDepthMm = isHidden ? getHiddenPocketDepthMm(options?.clickGapMm) : 0;
+  const pinFloorZ = maxZ - (hiddenPocketDepthMm + tolerances.plateThicknessMm + getChamberDepthMm(tolerances));
+
+  const diam = Math.max(2, magnet.diameterMm + magnet.clearanceMm);
+  const r = diam / 2;
+  const pocketDepth = Math.max(0.4, magnet.depthMm + 0.2);
+  const remainingUnderPin = pinFloorZ - pocketDepth;
+
+  const centers: Array<[number, number]> = [];
+  if (positions.length > 1) {
+    const probe = new SolidProbe(baseGeometry);
+    const outerLeft = Math.min(...positions);
+    const outerRight = Math.max(...positions);
+    const endX = outerRight + PIN_CHAMBER_HALF_MM + r + 0.8;
+    if (
+      canPlaceSolidMagnetAt(probe, -endX, 0, r, pocketDepth, maxZ, positions) &&
+      canPlaceSolidMagnetAt(probe, endX, 0, r, pocketDepth, maxZ, positions)
+    ) {
+      centers.push([-endX, 0], [endX, 0]);
+    } else {
+      centers.push([outerLeft, 0], [outerRight, 0]);
+    }
+  } else if (remainingUnderPin >= MAGNET_MIN_WALL_MM - 1e-6) {
+    centers.push([positions[0], 0]);
+  } else {
+    const probe = new SolidProbe(baseGeometry);
+    const yShift = PIN_CHAMBER_HALF_MM + r + 0.8;
+    const candidates: Array<[number, number]> = [
+      [positions[0], -yShift],
+      [positions[0], yShift],
+    ];
+    const solidSpot = candidates.find(([mx, my]) =>
+      canPlaceSolidMagnetAt(probe, mx, my, r, pocketDepth, maxZ, positions),
+    );
+    centers.push(solidSpot ?? [positions[0], 0]);
+  }
+
+  const warnings: string[] = [];
+  const touchesPinChamber = centers.some(([mx, my]) => overlapsAnyPinChamber(mx, my, r, positions));
+  if (touchesPinChamber && remainingUnderPin < MAGNET_MIN_WALL_MM - 1e-6) {
+    const sizeLabel = `${magnet.diameterMm}×${magnet.depthMm} mm`;
+    if (remainingUnderPin <= 0) {
+      warnings.push(
+        `El bolsillo del imán (${sizeLabel}) perfora el piso bajo la cámara de pines del switch (${remainingUnderPin.toFixed(2)} mm). Usa una base más alta o ancha, o un imán más delgado.`,
+      );
+    } else {
+      warnings.push(
+        `El bolsillo del imán (${sizeLabel}) deja solo ${remainingUnderPin.toFixed(2)} mm de pared bajo la cámara de pines (mínimo recomendado: 0.80 mm).`,
+      );
+    }
+  }
+
+  // Restar cada cilindro por cáscara cerrada independiente evita corrupción CSG cuando la argolla solapa el cuerpo
+  const shells = splitShells(positionsOf(baseGeometry));
+  const updatedShells: Float32Array[] = [];
+  for (const shell of shells) {
+    const overlapping = centers.filter(
+      ([mx, my]) =>
+        shell.max[0] > mx - r - 1e-4 &&
+        shell.min[0] < mx + r + 1e-4 &&
+        shell.max[1] > my - r - 1e-4 &&
+        shell.min[1] < my + r + 1e-4 &&
+        shell.max[2] > -0.5 &&
+        shell.min[2] < pocketDepth + 1e-4,
+    );
+    if (overlapping.length === 0) {
+      updatedShells.push(shell.pos);
+      continue;
+    }
+
+    let current = geometryFromPositions(shell.pos);
+    for (const [mx, my] of overlapping) {
+      const cutter = new THREE.CylinderGeometry(r, r, pocketDepth + 0.5, 36);
+      cutter.rotateX(Math.PI / 2);
+      cutter.translate(mx, my, (pocketDepth - 0.5) / 2);
+      const next = csgSubtract(current, cutter);
+      cutter.dispose();
+      current.dispose();
+      current = next;
+    }
+    updatedShells.push(positionsOf(current));
+    current.dispose();
+  }
+
+  const out = geometryFromPositions(concatPositions(updatedShells));
+  out.computeBoundingBox();
+  const minZ = out.boundingBox?.min.z ?? 0;
+  if (Math.abs(minZ) > 1e-6) {
+    out.translate(0, 0, -minZ);
+    out.computeBoundingBox();
+  }
+
+  return { geometry: out, warnings };
+}
+
+function carveAddonAtPositions(
+  addon: THREE.BufferGeometry | null,
+  cavity: Cavity | null,
+  positions: number[],
+): THREE.BufferGeometry | null {
+  if (!addon || !cavity) return addon;
+  let current: THREE.BufferGeometry = addon;
+  for (const sx of positions) {
+    if (Math.abs(sx) < 1e-6) {
+      const next = carveAddon(current, cavity);
+      if (next) current = next;
+    } else {
+      current.translate(-sx, 0, 0);
+      const pos = positionsOf(current);
+      const carved = carveClosed(pos, cavity);
+      if (carved === pos) {
+        current.translate(sx, 0, 0);
+      } else {
+        current.dispose();
+        current = geometryFromPositions(carved);
+        current.translate(sx, 0, 0);
+      }
+    }
+  }
+  return current;
+}
+
 export interface BaseBuildOptions {
   switchStyle?: 'hidden' | 'compact';
   clickGapMm?: number;
   /** Recibe las distancias medidas, para dibujar la vista previa de la argolla. */
   onAnchors?: (anchors: KeyringAnchors) => void;
+  magnet?: MagnetConfig;
+  switchPositionsX?: number[];
+  onWarnings?: (warnings: string[]) => void;
 }
 
 /**
- * Base lista para OrcaSlicer a partir de un sólido exterior: lo apoya en Z = 0, talla la cavidad
- * del switch en su cara superior y le hunde la argolla lateral en la pared.
+ * Base lista para OrcaSlicer a partir de un sólido exterior: lo apoya en Z = 0, talla una o varias
+ * cavidades de switch en su cara superior, hunde la argolla lateral y añade bolsillos de imán.
  */
 export function buildMxBaseFromOuterSolid(
   outerBaseSolid: THREE.BufferGeometry,
@@ -429,6 +688,7 @@ export function buildMxBaseFromOuterSolid(
     ? getHiddenBaseHeightMm(tolerances, options?.clickGapMm)
     : getBaseHeightMm(tolerances);
   const heightMm = Math.max(solid.boundingBox?.max.z ?? 0, minHeight);
+  const positions = options?.switchPositionsX?.length ? options.switchPositionsX : [0];
 
   const anchors = measureKeyringAnchors(
     solid.getAttribute('position').array as Float32Array,
@@ -436,9 +696,46 @@ export function buildMxBaseFromOuterSolid(
   );
   options?.onAnchors?.(anchors);
   const cavity = createBaseCavity(tolerances, heightMm, isHidden ? getHiddenPocketDepthMm(options?.clickGapMm) : 0);
-  const body = geometryFromPositions(cleanSoup(carveFlatFace(positionsOf(solid), heightMm, true, cavity)));
-  solid.dispose();
-  const lug = carveAddon(createKeyringGeometry(keyring, anchors, heightMm), cavity);
+
+  let body: THREE.BufferGeometry;
+  if (positions.length === 1 && Math.abs(positions[0]) < 1e-6) {
+    body = geometryFromPositions(cleanSoup(carveFlatFace(positionsOf(solid), heightMm, true, cavity)));
+    solid.dispose();
+  } else {
+    body = solid;
+    const baseCutter = geometryFromPositions(cavity.closed);
+    for (const sx of positions) {
+      const cutter = Math.abs(sx) < 1e-6 ? baseCutter : baseCutter.clone().translate(sx, 0, 0);
+      const next = csgSubtract(body, cutter);
+      if (cutter !== baseCutter) cutter.dispose();
+      body.dispose();
+      body = next;
+    }
+    baseCutter.dispose();
+    body.computeBoundingBox();
+    const minZ = body.boundingBox?.min.z ?? 0;
+    if (Math.abs(minZ) > 1e-6) {
+      body.translate(0, 0, -minZ);
+      body.computeBoundingBox();
+    }
+  }
+
+  if (options?.magnet?.enabled) {
+    const withMagnet = applyMagnetPocketToBase(body, tolerances, options.magnet, {
+      switchStyle: options.switchStyle,
+      clickGapMm: options.clickGapMm,
+      switchPositionsX: positions,
+    });
+    if (withMagnet.geometry !== body) {
+      body.dispose();
+      body = withMagnet.geometry;
+    }
+    if (withMagnet.warnings.length > 0) {
+      options.onWarnings?.(withMagnet.warnings);
+    }
+  }
+
+  const lug = carveAddonAtPositions(createKeyringGeometry(keyring, anchors, heightMm), cavity, positions);
   if (!lug) return body;
   const joined = mergeGeometriesClean([body, lug]);
   body.dispose();
@@ -479,21 +776,23 @@ export function createMxStemPostGeometry(
 export function buildMxCapFromOuterSolid(
   outerCapSolid: THREE.BufferGeometry,
   tolerances: SwitchTolerances,
-  options?: { pocketDepthMm?: number },
+  options?: { pocketDepthMm?: number; selfSupportingRoof?: boolean },
 ): THREE.BufferGeometry {
   const solid = groundedSolid(outerCapSolid);
-  const cavity = createCapCavity(tolerances, options?.pocketDepthMm);
+  const cavity = createCapCavity(tolerances, options?.pocketDepthMm, 0, options?.selfSupportingRoof ?? true);
   const cap = geometryFromPositions(cleanSoup(carveFlatFace(positionsOf(solid), 0, false, cavity)));
   solid.dispose();
   return cap;
 }
 
-/** Tapa de figura dividida (oculta o compacta): bolsillo de 5.0 mm y el resto macizo. */
+/** Tapa de figura dividida (oculta o compacta): bolsillo de 5.0 mm y techo a 45° opcional. */
 export function buildMxFigureCapFromOuterSolid(
   outerCapSolid: THREE.BufferGeometry,
   tolerances: SwitchTolerances,
+  options?: { selfSupportingRoof?: boolean },
 ): THREE.BufferGeometry {
   return buildMxCapFromOuterSolid(outerCapSolid, tolerances, {
     pocketDepthMm: FIGURE_CAP_POCKET_DEPTH_MM,
+    selfSupportingRoof: options?.selfSupportingRoof ?? true,
   });
 }

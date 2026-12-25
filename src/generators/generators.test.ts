@@ -3,8 +3,11 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_KEYRING,
   DEFAULT_TOLERANCES,
+  MX_SWITCH_PITCH_MM,
+  computeSwitchPositionsX,
   type Image25DConfig,
   type Mesh3DConfig,
+  type SwitchCount,
   type TemplateConfig,
 } from '../types/clicker';
 import { mergeGeometriesClean, validateGeometry } from '../cad/csgOps';
@@ -110,6 +113,7 @@ describe('templates generator', () => {
       const cfg: TemplateConfig = {
         templateId: meta.id,
         scaleMm: meta.defaultScaleMm,
+        switchCount: 1,
         baseColorHex: meta.defaultColors.base,
         primaryCapColorHex: meta.defaultColors.primary,
         accentColorHex: meta.defaultColors.accent,
@@ -121,6 +125,7 @@ describe('templates generator', () => {
 
       const res = buildTemplateClicker(cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
       assertValidClickerResult(res);
+      expect(res.switchPositionsX).toEqual([0]);
       res.baseGeometry.dispose();
       res.capGeometry.dispose();
     }
@@ -131,6 +136,7 @@ describe('templates generator', () => {
       const cfg: TemplateConfig = {
         templateId: 'custom-initials',
         scaleMm: 34,
+        switchCount: 1,
         baseColorHex: '#0f172a',
         primaryCapColorHex: '#1e293b',
         accentColorHex: '#38bdf8',
@@ -142,6 +148,92 @@ describe('templates generator', () => {
 
       const res = buildTemplateClicker(cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
       assertValidClickerResult(res);
+      res.baseGeometry.dispose();
+      res.capGeometry.dispose();
+    }
+  });
+
+  it('builds watertight Multi-Switch 2x1, 3x1, and 4x1 strips with 19.05 mm pitch and linear base width', () => {
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+    const widths: number[] = [];
+
+    for (const switchCount of [2, 3, 4] as SwitchCount[]) {
+      const cfg: TemplateConfig = {
+        templateId: 'classic-keycap',
+        scaleMm: 28,
+        switchCount,
+        baseColorHex: '#1e293b',
+        primaryCapColorHex: '#334155',
+        accentColorHex: '#0ea5e9',
+        detailColorHex: '#e0f2fe',
+        reliefHeightMm: 1.4,
+        initialsText: 'CF',
+        initialsShape: 'rounded',
+      };
+
+      const res = buildTemplateClicker(cfg, DEFAULT_TOLERANCES, noKeyring);
+      assertValidClickerResult(res);
+      expect(res.switchPositionsX).toEqual(computeSwitchPositionsX(switchCount));
+      for (let i = 1; i < res.switchPositionsX!.length; i++) {
+        expect(res.switchPositionsX![i] - res.switchPositionsX![i - 1]).toBeCloseTo(MX_SWITCH_PITCH_MM, 3);
+      }
+
+      res.baseGeometry.computeBoundingBox();
+      const box = res.baseGeometry.boundingBox!;
+      widths.push(box.max.x - box.min.x);
+
+      res.baseGeometry.dispose();
+      res.capGeometry.dispose();
+    }
+
+    expect(widths[1] - widths[0]).toBeCloseTo(MX_SWITCH_PITCH_MM, 2);
+    expect(widths[2] - widths[1]).toBeCloseTo(MX_SWITCH_PITCH_MM, 2);
+  });
+
+  it('builds valid Multi-Switch custom-initials strip with "LOVE" on 4x1', () => {
+    const cfg: TemplateConfig = {
+      templateId: 'custom-initials',
+      scaleMm: 34,
+      switchCount: 4,
+      baseColorHex: '#0f172a',
+      primaryCapColorHex: '#1e293b',
+      accentColorHex: '#38bdf8',
+      detailColorHex: '#f8fafc',
+      reliefHeightMm: 1.6,
+      initialsText: 'LOVE',
+      initialsShape: 'rounded',
+    };
+
+    const res = buildTemplateClicker(cfg, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    assertValidClickerResult(res);
+    expect(res.switchPositionsX).toHaveLength(4);
+    expect(res.colorLayers[2].label).toContain('LOVE');
+    res.baseGeometry.dispose();
+    res.capGeometry.dispose();
+  });
+
+  it('builds watertight 2x1 Multi-Switch strips for all 8 templates and supports crown keyring + magnet', () => {
+    const magnet = { enabled: true, diameterMm: 6, depthMm: 2, clearanceMm: 0.25 };
+    for (const meta of TEMPLATE_CATALOG) {
+      const cfg: TemplateConfig = {
+        templateId: meta.id,
+        scaleMm: meta.defaultScaleMm,
+        switchCount: 2,
+        baseColorHex: meta.defaultColors.base,
+        primaryCapColorHex: meta.defaultColors.primary,
+        accentColorHex: meta.defaultColors.accent,
+        detailColorHex: meta.defaultColors.detail,
+        reliefHeightMm: 1.4,
+        initialsText: 'AB',
+        initialsShape: meta.id === 'custom-initials' ? 'shield' : 'rounded',
+      };
+      const keyring =
+        meta.id === 'classic-keycap'
+          ? { ...DEFAULT_KEYRING, enabled: true, position: 'crown' as const }
+          : DEFAULT_KEYRING;
+      const res = buildTemplateClicker(cfg, DEFAULT_TOLERANCES, keyring, 0.45, meta.id === 'classic-keycap' ? magnet : undefined);
+      assertValidClickerResult(res);
+      expect(res.switchPositionsX).toHaveLength(2);
       res.baseGeometry.dispose();
       res.capGeometry.dispose();
     }
@@ -196,6 +288,8 @@ describe('meshConverter generator', () => {
     targetSizeMm: 34,
     convertMode: 'split',
     cutRatio: 0.48,
+    flatBottomTrimMm: 0,
+    selfSupportingRoof: true,
     rotateXDeg: 0,
     rotateYDeg: 0,
     rotateZDeg: 0,
@@ -336,5 +430,64 @@ describe('meshConverter generator', () => {
     asymmetric.dispose();
     res.baseGeometry.dispose();
     res.capGeometry.dispose();
+  });
+
+  it('trims rounded bottom flat at Z = 0 when flatBottomTrimMm > 0', () => {
+    const sphere = new THREE.SphereGeometry(18, 28, 20);
+    sphere.translate(0, 0, 18);
+
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+    const baseCfg: Mesh3DConfig = {
+      ...baseMeshConfig,
+      yUpToZUp: false,
+      autoScaleToSwitch: false,
+      targetSizeMm: 36,
+      cutRatio: 0.5,
+      flatBottomTrimMm: 0,
+      selfSupportingRoof: true,
+    };
+    const trimmedCfg: Mesh3DConfig = {
+      ...baseCfg,
+      flatBottomTrimMm: 2.0,
+    };
+
+    const untrimmedSummary = computeMeshTransformSummary(sphere, baseCfg, DEFAULT_TOLERANCES);
+    const trimmedSummary = computeMeshTransformSummary(sphere, trimmedCfg, DEFAULT_TOLERANCES);
+    expect(trimmedSummary.heightMm).toBeCloseTo(untrimmedSummary.heightMm - 2.0, 2);
+
+    const trimmed = convertExternalMeshToClicker(sphere, trimmedCfg, DEFAULT_TOLERANCES, noKeyring);
+    const untrimmed = convertExternalMeshToClicker(sphere, baseCfg, DEFAULT_TOLERANCES, noKeyring);
+    sphere.dispose();
+
+    assertValidClickerResult(trimmed);
+    expect(trimmed.switchPositionsX).toEqual([0]);
+
+    trimmed.baseGeometry.computeBoundingBox();
+    trimmed.capGeometry.computeBoundingBox();
+    untrimmed.baseGeometry.computeBoundingBox();
+    untrimmed.capGeometry.computeBoundingBox();
+
+    expect(trimmed.baseGeometry.boundingBox!.min.z).toBeCloseTo(0, 4);
+
+    // Múltiples vértices planos sobre Z = 0 formando la tapa inferior recortada
+    const pos = trimmed.baseGeometry.getAttribute('position');
+    let groundVertices = 0;
+    for (let i = 0; i < pos.count; i++) {
+      if (Math.abs(pos.getZ(i)) < 1e-3) groundVertices++;
+    }
+    expect(groundVertices).toBeGreaterThanOrEqual(24);
+
+    const trimmedTotalH =
+      (trimmed.baseGeometry.boundingBox!.max.z - trimmed.baseGeometry.boundingBox!.min.z) +
+      (trimmed.capGeometry.boundingBox!.max.z - trimmed.capGeometry.boundingBox!.min.z);
+    const untrimmedTotalH =
+      (untrimmed.baseGeometry.boundingBox!.max.z - untrimmed.baseGeometry.boundingBox!.min.z) +
+      (untrimmed.capGeometry.boundingBox!.max.z - untrimmed.capGeometry.boundingBox!.min.z);
+    expect(trimmedTotalH).toBeCloseTo(untrimmedTotalH - 2.0, 1);
+
+    trimmed.baseGeometry.dispose();
+    trimmed.capGeometry.dispose();
+    untrimmed.baseGeometry.dispose();
+    untrimmed.capGeometry.dispose();
   });
 });

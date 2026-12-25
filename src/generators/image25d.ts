@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { ClickerBuildResult, Image25DConfig, KeyringConfig, SwitchTolerances } from '../types/clicker';
+import type { ClickerBuildResult, Image25DConfig, KeyringConfig, MagnetConfig, SwitchTolerances } from '../types/clicker';
 import { computeColorLayers, snapToLayers, snapUpToLayers, type ColorBand } from '../cad/colorLayers';
 import { geometryFromPositions, mergeGeometriesClean, validateGeometry } from '../cad/geometryOps';
 import { TriangleSink, type Loop } from '../cad/loopMesh';
@@ -113,7 +113,8 @@ export function buildImage25DClickerFromGrid(
   config: Image25DConfig,
   tolerances: SwitchTolerances,
   keyring: KeyringConfig,
-  infillFactor = 0.45
+  infillFactor = 0.45,
+  magnet?: MagnetConfig,
 ): ClickerBuildResult {
   const warnings: string[] = [];
   const minFootprint = getMinimumFootprintMm(tolerances);
@@ -149,6 +150,9 @@ export function buildImage25DClickerFromGrid(
     onAnchors: (anchors) => {
       keyringAnchors = anchors;
     },
+    magnet,
+    switchPositionsX: [0],
+    onWarnings: (w) => warnings.push(...w),
   });
   outerBaseSolid.dispose();
 
@@ -220,6 +224,7 @@ export function buildImage25DClickerFromGrid(
     colorLayers,
     keyringAnchors,
     capBodyVertexCount,
+    switchPositionsX: [0],
     estimatedVolumeCm3: metrics.volumeCm3,
     estimatedGramsPLA: metrics.gramsPLA,
     warnings,

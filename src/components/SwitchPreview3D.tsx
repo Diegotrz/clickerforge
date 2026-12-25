@@ -22,6 +22,7 @@ export interface SwitchPreviewHandle {
 export interface SwitchPreview3DProps {
   ref?: Ref<SwitchPreviewHandle>;
   tolerances: SwitchTolerances;
+  positionX?: number;
   positionZ?: number;
   clippingPlanes?: THREE.Plane[];
   opacity?: number;
@@ -36,6 +37,7 @@ const PIN_LENGTH_MM = MX_BELOW_PLATE_MM - LOWER_BODY_DEPTH_MM;
 export function SwitchPreview3D({
   ref,
   tolerances,
+  positionX = 0,
   positionZ = 0,
   clippingPlanes = NO_CLIPPING,
   opacity = 1,
@@ -218,7 +220,7 @@ export function SwitchPreview3D({
   const plateLipZ = -tolerances.plateThicknessMm;
 
   return (
-    <group position={[0, 0, positionZ]} name="mx-blue-switch">
+    <group position={[positionX, 0, positionZ]} name="mx-blue-switch">
       {/* === LOWER HOUSING (13.8 x 13.8 mm below mounting plate) === */}
       <mesh
         position={[0, 0, -LOWER_BODY_DEPTH_MM / 2]}

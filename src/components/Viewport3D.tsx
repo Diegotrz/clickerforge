@@ -20,16 +20,19 @@ import {
   OrbitControls,
 } from '@react-three/drei';
 import * as THREE from 'three';
-import { Layers, MousePointerClick, Scissors } from 'lucide-react';
-import type {
-  ClickerBuildResult,
-  ColorLayerSpec,
-  KeyringConfig,
-  Mesh3DConfig,
-  MeshTransformSummary,
-  SwitchTolerances,
-  ViewportViewMode,
+import { AlertTriangle, Layers, MousePointerClick, Scissors } from 'lucide-react';
+import {
+  DEFAULT_BATCH_PLATE,
+  type BatchPlateConfig,
+  type ClickerBuildResult,
+  type ColorLayerSpec,
+  type KeyringConfig,
+  type Mesh3DConfig,
+  type MeshTransformSummary,
+  type SwitchTolerances,
+  type ViewportViewMode,
 } from '../types/clicker';
+import { computeBatchPlateLayout } from '../cad/batchPlate';
 import { buildMeshOrientationMatrix } from '../generators/meshFit';
 import {
   HIDDEN_BASE_FLOOR_MM,
@@ -63,6 +66,7 @@ export interface Viewport3DProps {
   isBuilding?: boolean;
   buildingLabel?: string;
   baseColorHex?: string;
+  batchConfig?: BatchPlateConfig;
   meshLivePreview?: MeshLivePreviewState | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
   /** @deprecated Top toolbar is rendered by App; retained for backwards compatibility. */
@@ -78,6 +82,13 @@ interface DimensionsMm {
   x: number;
   y: number;
   z: number;
+}
+
+interface BatchHudSummary {
+  totalWidthMm: number;
+  totalDepthMm: number;
+  fitsBed: boolean;
+  warningText: string | null;
 }
 
 const DEFAULT_CAMERA_POS = new THREE.Vector3(58, 48, 58);
@@ -147,7 +158,7 @@ function framePlate(
 ): { goalPos: THREE.Vector3; goalTarget: THREE.Vector3 } {
   const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
   const portraitScale = safeAspect < 1 ? Math.max(1, 1.05 / Math.max(safeAspect, 0.42)) : 1;
-  const zoom = THREE.MathUtils.clamp(Math.max(1, plateSpanMm / 92) * portraitScale, 1, 2.7);
+  const zoom = THREE.MathUtils.clamp(Math.max(1, plateSpanMm / 76) * portraitScale, 1, 4.6);
   const goalTarget = PLATE_TARGET_POS.clone();
   const goalPos = PLATE_CAMERA_OFFSET.clone().multiplyScalar(zoom).add(goalTarget);
   return { goalPos, goalTarget };
@@ -423,6 +434,62 @@ function paintCapGeometry(geometry: THREE.BufferGeometry, colorLayers: ColorLaye
   colorAttr.needsUpdate = true;
 }
 
+/**
+ * Partitions a non-indexed paintable cap BufferGeometry into N slices by assigning each
+ * triangle to its nearest switch X center so individual keys animate independently.
+ */
+function partitionCapGeometryBySwitchX(
+  source: THREE.BufferGeometry,
+  switchPositionsX: number[],
+): THREE.BufferGeometry[] {
+  const count = switchPositionsX.length;
+  const posAttr = source.getAttribute('position');
+  const normAttr = source.getAttribute('normal');
+  const colAttr = source.getAttribute('color');
+  const pos = posAttr.array as Float32Array;
+  const norm = normAttr.array as Float32Array;
+  const col = colAttr ? (colAttr.array as Float32Array) : null;
+  const triCount = Math.floor(pos.length / 9);
+
+  const bucketsPos: number[][] = Array.from({ length: count }, () => []);
+  const bucketsNorm: number[][] = Array.from({ length: count }, () => []);
+  const bucketsCol: number[][] = Array.from({ length: count }, () => []);
+
+  for (let t = 0; t < triCount; t++) {
+    const p = t * 9;
+    const cx = (pos[p] + pos[p + 3] + pos[p + 6]) / 3;
+    let bestIdx = 0;
+    let bestDist = Math.abs(cx - switchPositionsX[0]);
+    for (let i = 1; i < count; i++) {
+      const dist = Math.abs(cx - switchPositionsX[i]);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    const bp = bucketsPos[bestIdx];
+    const bn = bucketsNorm[bestIdx];
+    const bc = bucketsCol[bestIdx];
+    for (let k = 0; k < 9; k++) {
+      bp.push(pos[p + k]);
+      bn.push(norm[p + k]);
+      bc.push(col ? col[p + k] : 1);
+    }
+  }
+
+  return bucketsPos.map((bp, i) => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(bp, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(bucketsNorm[i], 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(bucketsCol[i], 3));
+    if (bp.length > 0) {
+      geo.computeBoundingBox();
+      geo.computeBoundingSphere();
+    }
+    return geo;
+  });
+}
+
 function getGeometryMetrics(geometry: THREE.BufferGeometry | null): {
   dims: DimensionsMm;
   center: THREE.Vector3;
@@ -454,6 +521,7 @@ interface SceneContentProps {
   tolerances: SwitchTolerances;
   viewMode: ViewportViewMode;
   baseColorHex: string;
+  batchConfig: BatchPlateConfig;
   meshLivePreview?: MeshLivePreviewState | null;
   keyringLivePreview?: KeyringLivePreviewState | null;
   explodedRatio: number;
@@ -463,7 +531,8 @@ interface SceneContentProps {
   resetCameraSignal: number;
   leftOpen: boolean;
   rightOpen: boolean;
-  onCapClick: () => void;
+  onCapClickIncrement: () => void;
+  onBatchHudChange: (hud: BatchHudSummary | null) => void;
   playDownstroke: (enabled: boolean) => void;
   playUpstroke: (enabled: boolean) => void;
 }
@@ -553,6 +622,16 @@ function MeshLivePreviewLayer({
   const invalidate = useThree((state) => state.invalidate);
   const { sourceGeometry, config, summary } = preview;
 
+  // World-space floor plane (Z-up root rotated -90° around X => local +Z is world +Y)
+  const floorClippingPlane = useMemo(() => new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), []);
+  const previewClippingPlanes = useMemo(
+    () =>
+      config.flatBottomTrimMm > 0
+        ? [...clippingPlanes, floorClippingPlane]
+        : clippingPlanes,
+    [config.flatBottomTrimMm, clippingPlanes, floorClippingPlane],
+  );
+
   useEffect(() => {
     const grp = groupRef.current;
     if (!grp) return;
@@ -580,10 +659,10 @@ function MeshLivePreviewLayer({
       metalness: 0.08,
       transparent: true,
       opacity: 0.72,
-      clippingPlanes,
+      clippingPlanes: previewClippingPlanes,
       side: THREE.DoubleSide,
     });
-  }, [config.capColorHex, clippingPlanes]);
+  }, [config.capColorHex, previewClippingPlanes]);
 
   const isHiddenPreview =
     config.convertMode === 'split' && config.switchStyle === 'hidden';
@@ -674,6 +753,7 @@ function SceneContent({
   tolerances,
   viewMode,
   baseColorHex,
+  batchConfig,
   meshLivePreview,
   keyringLivePreview,
   explodedRatio,
@@ -683,7 +763,8 @@ function SceneContent({
   resetCameraSignal,
   leftOpen,
   rightOpen,
-  onCapClick,
+  onCapClickIncrement,
+  onBatchHudChange,
   playDownstroke,
   playUpstroke,
 }: SceneContentProps) {
@@ -693,12 +774,21 @@ function SceneContent({
   const controlsRef = useRef<ComponentRef<typeof OrbitControls>>(null);
   const [capHovered, setCapHovered] = useState(false);
   const capMeshRef = useRef<THREE.Mesh>(null);
-  const switchRef = useRef<SwitchPreviewHandle>(null);
+  const capSliceRefs = useRef<Array<THREE.Mesh | null>>([]);
+  const switchRefs = useRef<Array<SwitchPreviewHandle | null>>([]);
   /** Resting Z of the cap; the click animation moves the meshes directly, without re-rendering. */
   const capRestZRef = useRef(0);
   /** Assembled height and widest footprint (mm), for framing the camera. */
   const assemblySizeRef = useRef<[heightMm: number, spanMm: number]>([28, 34]);
   const plateSpanRef = useRef(78);
+
+  const switchPositionsX = useMemo(
+    () => (buildResult?.switchPositionsX?.length ? buildResult.switchPositionsX : [0]),
+    [buildResult?.switchPositionsX],
+  );
+  const isMultiSwitch = switchPositionsX.length > 1;
+  const switchCountRef = useRef(switchPositionsX.length);
+  switchCountRef.current = switchPositionsX.length;
 
   const aspect = size.height > 0 ? size.width / size.height : 1.6;
   const orientation: 'portrait' | 'landscape' = aspect < 1 ? 'portrait' : 'landscape';
@@ -773,30 +863,41 @@ function SceneContent({
     invalidate();
   }, [leftOpen, rightOpen, invalidate]);
 
-  // Click animation timeline state (crisp press + spring rebound)
-  const clickAnimRef = useRef<{
-    active: boolean;
-    elapsed: number;
-    upstrokePlayed: boolean;
-  }>({
-    active: false,
-    elapsed: 0,
-    upstrokePlayed: false,
-  });
+  // Per-key click animation state (crisp press + spring rebound)
+  const keyAnimsRef = useRef<
+    Array<{ active: boolean; elapsed: number; upstrokePlayed: boolean }>
+  >([]);
+
+  const triggerKeyIndices = useCallback(
+    (indices: number[]) => {
+      for (const idx of indices) {
+        keyAnimsRef.current[idx] = {
+          active: true,
+          elapsed: 0,
+          upstrokePlayed: false,
+        };
+      }
+      playDownstroke(soundEnabled);
+      invalidate();
+    },
+    [playDownstroke, soundEnabled, invalidate],
+  );
 
   const lastTriggerRef = useRef(pressTriggerCount);
   useEffect(() => {
     if (pressTriggerCount > lastTriggerRef.current) {
       lastTriggerRef.current = pressTriggerCount;
-      clickAnimRef.current = {
-        active: true,
-        elapsed: 0,
-        upstrokePlayed: false,
-      };
-      playDownstroke(soundEnabled);
-      invalidate();
+      const allIndices = Array.from({ length: switchCountRef.current }, (_, i) => i);
+      triggerKeyIndices(allIndices);
     }
-  }, [pressTriggerCount, playDownstroke, soundEnabled, invalidate]);
+  }, [pressTriggerCount, triggerKeyIndices]);
+
+  // Reset per-key animation arrays when switch count changes
+  useEffect(() => {
+    keyAnimsRef.current = keyAnimsRef.current.slice(0, switchPositionsX.length);
+    capSliceRefs.current.length = switchPositionsX.length;
+    switchRefs.current.length = switchPositionsX.length;
+  }, [switchPositionsX.length]);
 
   useEffect(() => {
     document.body.style.cursor = capHovered ? 'pointer' : '';
@@ -823,6 +924,21 @@ function SceneContent({
     }
   }, [viewMode, computeGoalCamera, invalidate]);
 
+  // Smoothly reframe when batch copy count changes while viewing the K1 Max plate
+  const prevBatchCopiesRef = useRef(batchConfig.copies);
+  useEffect(() => {
+    if (prevBatchCopiesRef.current !== batchConfig.copies) {
+      prevBatchCopiesRef.current = batchConfig.copies;
+      if (viewModeRef.current === 'plate') {
+        camTransitionRef.current = {
+          active: true,
+          ...computeGoalCamera('plate', aspectRef.current),
+        };
+        invalidate();
+      }
+    }
+  }, [batchConfig.copies, computeGoalCamera, invalidate]);
+
   useEffect(() => {
     if (resetCameraSignal === 0) return;
     camTransitionRef.current = {
@@ -833,24 +949,36 @@ function SceneContent({
     // Only on the signal: changing unrelated state must not undo the user's camera
   }, [resetCameraSignal, computeGoalCamera, invalidate]);
 
-  const applyPress = (offsetMm: number): void => {
+  const applyKeyPress = (index: number, offsetMm: number): void => {
     const pressed = viewMode === 'plate' ? 0 : offsetMm;
+    if (isMultiSwitch && viewMode !== 'plate') {
+      const sliceMesh = capSliceRefs.current[index];
+      if (sliceMesh) sliceMesh.position.z = capRestZRef.current - pressed;
+      switchRefs.current[index]?.setPress(pressed);
+      return;
+    }
     if (capMeshRef.current) capMeshRef.current.position.z = capRestZRef.current - pressed;
-    switchRef.current?.setPress(pressed);
+    switchRefs.current[0]?.setPress(pressed);
   };
 
   // The canvas renders on demand: every animated frame asks for the next one
   useFrame((_, rawDelta) => {
     const dt = Math.min(rawDelta, 0.05);
 
-    // 1. Click travel animation (0 -> 4.0 mm -> elastic rebound -> 0)
-    const anim = clickAnimRef.current;
-    if (anim.active) {
+    // 1. Per-key click travel animation (0 -> 4.0 mm -> elastic rebound -> 0)
+    const downDuration = 0.052;
+    const holdDuration = 0.04;
+    const upDuration = 0.165;
+    let anyActive = false;
+    let playedUpstrokeThisFrame = false;
+
+    const anims = keyAnimsRef.current;
+    for (let i = 0; i < anims.length; i++) {
+      const anim = anims[i];
+      if (!anim || !anim.active) continue;
+      anyActive = true;
       anim.elapsed += dt;
       const t = anim.elapsed;
-      const downDuration = 0.052;
-      const holdDuration = 0.04;
-      const upDuration = 0.165;
 
       let nextOffset = 0;
       if (t < downDuration) {
@@ -862,7 +990,10 @@ function SceneContent({
       } else if (t < downDuration + holdDuration + upDuration) {
         if (!anim.upstrokePlayed) {
           anim.upstrokePlayed = true;
-          playUpstroke(soundEnabled);
+          if (!playedUpstrokeThisFrame) {
+            playedUpstrokeThisFrame = true;
+            playUpstroke(soundEnabled);
+          }
         }
         const p = (t - downDuration - holdDuration) / upDuration;
         // Damped spring overshoot return
@@ -872,9 +1003,9 @@ function SceneContent({
       } else {
         anim.active = false;
       }
-      applyPress(nextOffset);
-      invalidate();
+      applyKeyPress(i, nextOffset);
     }
+    if (anyActive) invalidate();
 
     // 2. Camera reset/mode lerp
     const trans = camTransitionRef.current;
@@ -902,17 +1033,34 @@ function SceneContent({
     [buildResult?.capGeometry],
   );
 
+  // Partition multi-switch cap triangles by nearest switch X center outside plate view
+  const capSlices = useMemo(() => {
+    if (!coloredCapGeometry || !isMultiSwitch || viewMode === 'plate') return [];
+    return partitionCapGeometryBySwitchX(coloredCapGeometry, switchPositionsX);
+  }, [coloredCapGeometry, isMultiSwitch, viewMode, switchPositionsX]);
+
   useLayoutEffect(() => {
     if (!coloredCapGeometry || !buildResult) return;
     paintCapGeometry(coloredCapGeometry, buildResult.colorLayers);
+    for (const slice of capSlices) {
+      paintCapGeometry(slice, buildResult.colorLayers);
+    }
     invalidate();
-  }, [coloredCapGeometry, buildResult?.colorLayers, invalidate]);
+  }, [coloredCapGeometry, capSlices, buildResult?.colorLayers, invalidate]);
 
   useEffect(() => {
     return () => {
       coloredCapGeometry?.dispose();
     };
   }, [coloredCapGeometry]);
+
+  useEffect(() => {
+    return () => {
+      for (const slice of capSlices) {
+        slice.dispose();
+      }
+    };
+  }, [capSlices]);
 
   // Reuse a single clipping plane instance and update its constant smoothly during drag
   const clippingPlane = useMemo(() => new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0), []);
@@ -971,6 +1119,21 @@ function SceneContent({
     };
   }, [sectionOutlineGeo]);
 
+  // K1 Max bed perimeter outline (visible in plate mode)
+  const bedOutlineGeo = useMemo(() => {
+    const bed = batchConfig.bedSizeMm || 300;
+    const plane = new THREE.PlaneGeometry(bed, bed);
+    const edges = new THREE.EdgesGeometry(plane);
+    plane.dispose();
+    return edges;
+  }, [batchConfig.bedSizeMm]);
+
+  useEffect(() => {
+    return () => {
+      bedOutlineGeo.dispose();
+    };
+  }, [bedOutlineGeo]);
+
   // Dashed alignment guide line for exploded view
   const guideLineGeo = useMemo(() => {
     const geo = new THREE.BufferGeometry();
@@ -989,11 +1152,13 @@ function SceneContent({
     });
   }, []);
 
-  const guideLineObject = useMemo(() => {
-    const line = new THREE.Line(guideLineGeo, guideLineMat);
-    line.computeLineDistances();
-    return line;
-  }, [guideLineGeo, guideLineMat]);
+  const guideLineObjects = useMemo(() => {
+    return switchPositionsX.map(() => {
+      const line = new THREE.Line(guideLineGeo, guideLineMat);
+      line.computeLineDistances();
+      return line;
+    });
+  }, [guideLineGeo, guideLineMat, switchPositionsX]);
 
   useEffect(() => {
     return () => {
@@ -1023,27 +1188,49 @@ function SceneContent({
   const switchLiftMm = viewMode === 'exploded' ? explodedRatio * 22 : 0;
   const capLiftMm = viewMode === 'exploded' ? explodedRatio * 46 : 0;
 
-  // Side-by-side layout for OrcaSlicer plate mode
-  const plateGapMm = 14;
+  // K1 Max batch plate layout (pairs mode)
+  const batchLayout = useMemo(() => {
+    if (viewMode !== 'plate' || !buildResult?.baseGeometry || !coloredCapGeometry) {
+      return null;
+    }
+    return computeBatchPlateLayout(
+      buildResult.baseGeometry,
+      coloredCapGeometry,
+      batchConfig,
+      'pairs',
+    );
+  }, [viewMode, buildResult?.baseGeometry, coloredCapGeometry, batchConfig]);
+
+  useEffect(() => {
+    if (!batchLayout) {
+      onBatchHudChange(null);
+      return;
+    }
+    onBatchHudChange({
+      totalWidthMm: batchLayout.totalWidthMm,
+      totalDepthMm: batchLayout.totalDepthMm,
+      fitsBed: batchLayout.fitsBed,
+      warningText: batchLayout.warnings[0] ?? null,
+    });
+  }, [batchLayout, onBatchHudChange]);
+
   const baseWidthX = baseMetrics?.dims.x ?? 32;
   const capWidthX = capMetrics?.dims.x ?? 32;
-  const totalPlateSpan = baseWidthX + plateGapMm + capWidthX;
+  const slot0 = batchLayout?.slots[0] ?? null;
 
-  const basePosX =
-    viewMode === 'plate' ? -totalPlateSpan / 2 + baseWidthX / 2 - (baseMetrics?.center.x ?? 0) : 0;
-  const basePosY = viewMode === 'plate' ? -(baseMetrics?.center.y ?? 0) : 0;
-  const basePos = useMemo<[number, number, number]>(() => [basePosX, basePosY, 0], [basePosX, basePosY]);
-
-  const capPosX =
-    viewMode === 'plate' ? totalPlateSpan / 2 - capWidthX / 2 - (capMetrics?.center.x ?? 0) : 0;
-  const capPosY = viewMode === 'plate' ? -(capMetrics?.center.y ?? 0) : 0;
+  const basePos = useMemo<[number, number, number]>(
+    () => (viewMode === 'plate' && slot0?.basePos ? slot0.basePos : [0, 0, 0]),
+    [viewMode, slot0?.basePos],
+  );
   const capPosZ = viewMode === 'plate' ? 0 : capSeatZ + capLiftMm;
   const capPos = useMemo<[number, number, number]>(
-    () => [capPosX, capPosY, capPosZ],
-    [capPosX, capPosY, capPosZ],
+    () => (viewMode === 'plate' && slot0?.capPos ? slot0.capPos : [0, 0, capPosZ]),
+    [viewMode, slot0?.capPos, capPosZ],
   );
   capRestZRef.current = capPosZ;
-  plateSpanRef.current = totalPlateSpan;
+  plateSpanRef.current = batchLayout
+    ? Math.max(batchLayout.totalWidthMm, batchLayout.totalDepthMm, 78)
+    : baseWidthX + 14 + capWidthX;
   assemblySizeRef.current = [
     capSeatZ + (capMetrics?.dims.z ?? 9),
     Math.max(baseWidthX, capWidthX, baseMetrics?.dims.y ?? 0, capMetrics?.dims.y ?? 0),
@@ -1054,7 +1241,7 @@ function SceneContent({
   const baseGeoId = getGeometryId(buildResult?.baseGeometry);
   const capGeoId = getGeometryId(buildResult?.capGeometry);
   const explodedBucket = viewMode === 'exploded' ? Math.round(explodedRatio * 5) : 0;
-  const contactShadowBakeKey = `${baseGeoId}-${capGeoId}-${viewMode}-${explodedBucket}-${meshLivePreview?.active ? 1 : 0}`;
+  const contactShadowBakeKey = `${baseGeoId}-${capGeoId}-${viewMode}-${batchConfig.copies}-${explodedBucket}-${meshLivePreview?.active ? 1 : 0}`;
 
   // Dock-aware ViewCube Gizmo layout (hidden on tiny mobile screens < 640px so Probar Click stays uncluttered)
   const showGizmo = size.width >= 640;
@@ -1069,16 +1256,17 @@ function SceneContent({
           : [348, 112]
         : [56, 60];
 
-  const handleCapPointerDown = (e: ThreeEvent<PointerEvent>) => {
+  const handleCapPointerDown = (e: ThreeEvent<PointerEvent>, index: number) => {
     e.stopPropagation();
     if (viewMode === 'plate') return;
-    onCapClick();
+    triggerKeyIndices([index]);
+    onCapClickIncrement();
   };
 
   return (
     <>
       <color attach="background" args={['#0B0C0F']} />
-      <fog attach="fog" args={['#0B0C0F', 240, 560]} />
+      <fog attach="fog" args={['#0B0C0F', 480, 1100]} />
 
       {/* 100% Local Procedural Studio IBL Environment (bakes once) */}
       <StudioEnvironment />
@@ -1124,8 +1312,8 @@ function SceneContent({
         sectionSize={50}
         sectionThickness={1.1}
         sectionColor="#292d38"
-        fadeDistance={240}
-        fadeStrength={1.25}
+        fadeDistance={360}
+        fadeStrength={1.2}
         infiniteGrid={false}
       />
 
@@ -1155,12 +1343,61 @@ function SceneContent({
 
       {/* === Z-UP CAD ASSEMBLY GROUP (+Z becomes world +Y) === */}
       <group rotation={[-Math.PI / 2, 0, 0]} name="clicker-z-up-root">
+        {/* K1 Max 300×300 mm bed perimeter outline in plate mode */}
+        {viewMode === 'plate' && (
+          <lineSegments geometry={bedOutlineGeo} position={[0, 0, 0.05]}>
+            <lineBasicMaterial
+              color={batchLayout && !batchLayout.fitsBed ? '#fb7185' : '#FF5C28'}
+              transparent
+              opacity={batchLayout && !batchLayout.fitsBed ? 0.92 : 0.45}
+            />
+          </lineSegments>
+        )}
+
         {meshLivePreview?.active ? (
           <MeshLivePreviewLayer
             preview={meshLivePreview}
             tolerances={tolerances}
             clippingPlanes={activeClippingPlanes}
           />
+        ) : viewMode === 'plate' && batchLayout ? (
+          <>
+            {batchLayout.slots.map((slot) => (
+              <group key={`batch-slot-${slot.index}`}>
+                {slot.basePos && buildResult?.baseGeometry && (
+                  <mesh
+                    geometry={buildResult.baseGeometry}
+                    material={baseMaterial}
+                    position={slot.basePos}
+                    castShadow
+                    receiveShadow
+                    name={slot.index === 0 ? 'clicker-base' : `clicker-base-${slot.index}`}
+                  />
+                )}
+                {slot.capPos && coloredCapGeometry && (
+                  <mesh
+                    geometry={coloredCapGeometry}
+                    material={capMaterial}
+                    position={slot.capPos}
+                    castShadow
+                    receiveShadow
+                    name={slot.index === 0 ? 'clicker-cap' : `clicker-cap-${slot.index}`}
+                  />
+                )}
+              </group>
+            ))}
+
+            {/* Live GPU preview ghost ring when dragging keyring sliders */}
+            {keyringLivePreview?.active && buildResult && (
+              <KeyringGhostOverlay
+                keyring={keyringLivePreview.keyring}
+                buildResult={buildResult}
+                baseHeightMm={baseHeightMm}
+                basePos={basePos}
+                capPos={capPos}
+              />
+            )}
+          </>
         ) : (
           <>
             {/* Base mesh (always resting at Z = 0) */}
@@ -1175,18 +1412,43 @@ function SceneContent({
               />
             )}
 
-            {/* Blue MX Switch inside socket (hidden in OrcaSlicer plate mode) */}
-            {viewMode !== 'plate' && (
+            {/* Blue MX Switch(es) inside socket(s) */}
+            {switchPositionsX.map((sx, idx) => (
               <SwitchPreview3D
-                ref={switchRef}
+                key={`mx-switch-${idx}`}
+                ref={(el) => {
+                  switchRefs.current[idx] = el;
+                }}
                 tolerances={tolerances}
+                positionX={sx}
                 positionZ={switchPosZ}
                 clippingPlanes={activeClippingPlanes}
               />
-            )}
+            ))}
 
-            {/* Cap mesh (vertex-colored filament layers, clickable to test click!) */}
-            {coloredCapGeometry && (
+            {/* Cap mesh(es): partitioned per switch in Multi-Switch mode for independent click */}
+            {isMultiSwitch && capSlices.length === switchPositionsX.length ? (
+              capSlices.map((sliceGeo, idx) => (
+                <mesh
+                  key={`cap-slice-${idx}`}
+                  ref={(el) => {
+                    capSliceRefs.current[idx] = el;
+                  }}
+                  geometry={sliceGeo}
+                  material={capMaterial}
+                  position={capPos}
+                  castShadow
+                  receiveShadow
+                  onPointerDown={(e) => handleCapPointerDown(e, idx)}
+                  onPointerOver={(e) => {
+                    e.stopPropagation();
+                    setCapHovered(true);
+                  }}
+                  onPointerOut={() => setCapHovered(false)}
+                  name={`clicker-cap-${idx}`}
+                />
+              ))
+            ) : coloredCapGeometry ? (
               <mesh
                 ref={capMeshRef}
                 geometry={coloredCapGeometry}
@@ -1194,16 +1456,15 @@ function SceneContent({
                 position={capPos}
                 castShadow
                 receiveShadow
-                onPointerDown={handleCapPointerDown}
+                onPointerDown={(e) => handleCapPointerDown(e, 0)}
                 onPointerOver={(e) => {
-                  if (viewMode === 'plate') return;
                   e.stopPropagation();
                   setCapHovered(true);
                 }}
                 onPointerOut={() => setCapHovered(false)}
                 name="clicker-cap"
               />
-            )}
+            ) : null}
 
             {/* Live GPU preview ghost ring when dragging keyring sliders */}
             {keyringLivePreview?.active && buildResult && (
@@ -1218,43 +1479,58 @@ function SceneContent({
           </>
         )}
 
-        {/* Exploded view vertical centerline guide */}
-        {!meshLivePreview?.active && viewMode === 'exploded' && explodedRatio > 0.05 && (
-          <primitive object={guideLineObject} />
-        )}
+        {/* Exploded view vertical centerline guide(s) */}
+        {!meshLivePreview?.active &&
+          viewMode === 'exploded' &&
+          explodedRatio > 0.05 &&
+          switchPositionsX.map((sx, idx) => (
+            <primitive
+              key={`guide-${idx}`}
+              object={guideLineObjects[idx]}
+              position={[sx, 0, 0]}
+            />
+          ))}
 
-        {/* OrcaSlicer print orientation labels */}
-        {!meshLivePreview?.active && viewMode === 'plate' && baseMetrics && (
-          <Html
-            position={[
-              basePos[0] + baseMetrics.center.x,
-              -baseMetrics.dims.y / 2 - 5.5,
-              1.5,
-            ]}
-            center
-            distanceFactor={95}
-          >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/[0.12] bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-ink shadow-lg">
-              BASE · Z=0
-            </div>
-          </Html>
-        )}
+        {/* OrcaSlicer print orientation labels (only for single-copy plate to avoid clutter) */}
+        {!meshLivePreview?.active &&
+          viewMode === 'plate' &&
+          batchConfig.copies === 1 &&
+          slot0?.basePos &&
+          baseMetrics && (
+            <Html
+              position={[
+                slot0.basePos[0] + baseMetrics.center.x,
+                slot0.basePos[1] + baseMetrics.center.y - baseMetrics.dims.y / 2 - 5.5,
+                1.5,
+              ]}
+              center
+              distanceFactor={95}
+            >
+              <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/[0.12] bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-ink shadow-lg">
+                BASE · Z=0
+              </div>
+            </Html>
+          )}
 
-        {!meshLivePreview?.active && viewMode === 'plate' && capMetrics && (
-          <Html
-            position={[
-              capPos[0] + capMetrics.center.x,
-              -capMetrics.dims.y / 2 - 5.5,
-              1.5,
-            ]}
-            center
-            distanceFactor={95}
-          >
-            <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-accent/45 bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-accent shadow-lg">
-              TAPA · BOCA ARRIBA
-            </div>
-          </Html>
-        )}
+        {!meshLivePreview?.active &&
+          viewMode === 'plate' &&
+          batchConfig.copies === 1 &&
+          slot0?.capPos &&
+          capMetrics && (
+            <Html
+              position={[
+                slot0.capPos[0] + capMetrics.center.x,
+                slot0.capPos[1] + capMetrics.center.y - capMetrics.dims.y / 2 - 5.5,
+                1.5,
+              ]}
+              center
+              distanceFactor={95}
+            >
+              <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-accent/45 bg-surface-solid/95 px-2.5 py-1 font-mono text-[10px] font-medium tracking-wider text-accent shadow-lg">
+                TAPA · BOCA ARRIBA
+              </div>
+            </Html>
+          )}
       </group>
 
       <OrbitControls
@@ -1263,7 +1539,7 @@ function SceneContent({
         enableDamping
         dampingFactor={0.08}
         minDistance={18}
-        maxDistance={420}
+        maxDistance={720}
         maxPolarAngle={Math.PI * 0.62}
         onStart={() => {
           camTransitionRef.current.active = false;
@@ -1298,6 +1574,7 @@ export function Viewport3D({
   onViewModeChange,
   isBuilding = false,
   baseColorHex = '#334155',
+  batchConfig = DEFAULT_BATCH_PLATE,
   meshLivePreview = null,
   keyringLivePreview = null,
   soundEnabled = true,
@@ -1310,10 +1587,15 @@ export function Viewport3D({
   const [clickCount, setClickCount] = useState(0);
   const [pressTriggerCount, setPressTriggerCount] = useState(0);
   const [internalResetCount, setInternalResetCount] = useState(0);
+  const [batchHud, setBatchHud] = useState<BatchHudSummary | null>(null);
 
   const resetCameraSignal = (resetCameraSignalProp ?? 0) + internalResetCount;
 
   const { playDownstroke, playUpstroke } = useMxBlueAudio();
+
+  const incrementClickCount = useCallback(() => {
+    setClickCount((prev) => prev + 1);
+  }, []);
 
   const triggerClick = useCallback(() => {
     setClickCount((prev) => prev + 1);
@@ -1396,7 +1678,7 @@ export function Viewport3D({
           position: [DEFAULT_CAMERA_POS.x, DEFAULT_CAMERA_POS.y, DEFAULT_CAMERA_POS.z],
           fov: 35,
           near: 0.5,
-          far: 1200,
+          far: 1600,
         }}
         gl={{
           localClippingEnabled: true,
@@ -1410,6 +1692,7 @@ export function Viewport3D({
           tolerances={tolerances}
           viewMode={viewMode}
           baseColorHex={baseColorHex}
+          batchConfig={batchConfig}
           meshLivePreview={meshLivePreview}
           keyringLivePreview={keyringLivePreview}
           explodedRatio={explodedPercent / 100}
@@ -1419,7 +1702,8 @@ export function Viewport3D({
           resetCameraSignal={resetCameraSignal}
           leftOpen={leftOpen}
           rightOpen={rightOpen}
-          onCapClick={triggerClick}
+          onCapClickIncrement={incrementClickCount}
+          onBatchHudChange={setBatchHud}
           playDownstroke={playDownstroke}
           playUpstroke={playUpstroke}
         />
@@ -1434,7 +1718,28 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Mode-specific Contextual Sliders (Exploded / Section) */}
+      {/* Mode-specific Contextual Sliders / Batch HUD (Exploded / Section / Plate) */}
+      {viewMode === 'plate' && batchHud && (
+        <div
+          data-testid="plate-batch-hud"
+          className="cf-glass-shell cf-pill-in pointer-events-none absolute bottom-16 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] text-ink"
+        >
+          <span className="whitespace-nowrap font-mono tabular-nums">
+            Placa K1 Max · ×{batchConfig.copies} · {Math.round(batchHud.totalWidthMm)}×
+            {Math.round(batchHud.totalDepthMm)} mm
+          </span>
+          {!batchHud.fitsBed && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-300 ring-1 ring-rose-500/40"
+              title={batchHud.warningText ?? undefined}
+            >
+              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+              Excede cama
+            </span>
+          )}
+        </div>
+      )}
+
       {viewMode === 'exploded' && (
         <div className="cf-glass-shell cf-pill-in absolute bottom-16 left-1/2 z-20 flex w-72 max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-full px-4 py-2">
           <Layers className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {
   ClickerBuildResult,
   KeyringConfig,
+  MagnetConfig,
   Mesh3DConfig,
   MeshTransformSummary,
   SwitchTolerances,
@@ -13,11 +14,12 @@ import { countSourceOpenEdges, getFigureSource, transformShell } from '../cad/fi
 import { validateGeometry, geometryFromPositions, positionsOf } from '../cad/geometryOps';
 import { keepAttachedShells } from '../cad/islands';
 import { cleanMesh, creasedNormals } from '../cad/meshClean';
-import { concatPositions, splitShells } from '../cad/meshShells';
+import { concatPositions, splitShells, type Shell } from '../cad/meshShells';
 import {
   CAP_ROOF_THICKNESS_MM,
   FIGURE_CAP_POCKET_DEPTH_MM,
   MIN_WALL_MM,
+  applyMagnetPocketToBase,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
   carveAddon,
@@ -36,6 +38,7 @@ import {
   measureKeyringAnchors,
   type KeyringAnchors,
 } from '../cad/mxGeometry';
+import { capSection, sliceShell } from '../cad/planeSlice';
 import { estimatePrintMetrics } from '../cad/printMetrics';
 import { buildMeshOrientationMatrix, computeMeshTransformSummary } from './meshFit';
 
@@ -119,6 +122,30 @@ function figurePocketDepth(config: Mesh3DConfig): number {
   return config.switchStyle === 'hidden' ? getHiddenPocketDepthMm(config.clickGapMm) : 0;
 }
 
+/** Recorta las cáscaras por Z = 0, tapa la base plana y reconstruye sólidos cerrados apoyados en Z = 0. */
+function trimShellsAtGround(shells: Shell[]): Shell[] {
+  const kept: Shell[] = [];
+  for (const shell of shells) {
+    const sliced = sliceShell(shell, 0);
+    if (sliced.upper.length === 0) continue;
+    if (!sliced.contour) {
+      kept.push(shell);
+      continue;
+    }
+    const parts: Float32Array[] = [sliced.upper];
+    const bottomCap = capSection(sliced.contour, 0, false);
+    if (bottomCap && bottomCap.length > 0) {
+      parts.push(bottomCap);
+    }
+    const rebuilt = splitShells(cleanMesh(concatPositions(parts))).filter((s) => s.pos.length >= 9 * 4);
+    kept.push(...rebuilt);
+  }
+  if (kept.length === 0) {
+    throw new Error('El recorte inferior eliminó toda la figura. Reduce "Aplanar base (Z=0)".');
+  }
+  return kept;
+}
+
 function carveSplitFigure(
   source: ReturnType<typeof getFigureSource>,
   placement: THREE.Matrix4,
@@ -127,7 +154,11 @@ function carveSplitFigure(
   tolerances: SwitchTolerances,
 ): Omit<CarvedFigure, 'key'> {
   const warnings: string[] = [];
-  const shells = source.shells.map((s) => transformShell(s, placement));
+  let shells = source.shells.map((s) => transformShell(s, placement));
+  if ((config.flatBottomTrimMm ?? 0) > 0) {
+    shells = trimShellsAtGround(shells);
+  }
+  const selfSupportingRoof = config.selfSupportingRoof ?? true;
   const minBaseHeight =
     config.switchStyle === 'hidden'
       ? getHiddenBaseHeightMm(tolerances, config.clickGapMm)
@@ -140,7 +171,7 @@ function carveSplitFigure(
     const lift = Math.max(PLINTH_HEIGHT_MM - 0.3, minBaseHeight - cutZ);
     const baseTopZ = cutZ + lift;
     const baseCavity = createBaseCavity(tolerances, baseTopZ, figurePocketDepth(config));
-    const capCavity = createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM);
+    const capCavity = createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, 0, selfSupportingRoof);
     const { lower, upper } = splitAndCarve(
       shells,
       cutZ,
@@ -185,7 +216,7 @@ function carveSplitFigure(
     shells,
     cutZ,
     baseCavity,
-    createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, cutZ),
+    createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, cutZ, selfSupportingRoof),
   );
 
   if (!summary.meetsSwitchRequirements) {
@@ -216,7 +247,7 @@ function carveSplitFigure(
     base,
     cap,
     baseCavity,
-    capCavity: createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM),
+    capCavity: createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, 0, selfSupportingRoof),
     warnings,
     bands: [{ label: 'Tapa Figura 3D', colorHex: config.capColorHex, slot: 'mesh-cap', heightMm: cap.heightMm }],
   };
@@ -230,6 +261,7 @@ function carveCapOnlyFigure(
   tolerances: SwitchTolerances,
 ): Omit<CarvedFigure, 'key'> {
   const warnings: string[] = [];
+  const selfSupportingRoof = config.selfSupportingRoof ?? true;
   const footprint = getMinimumFootprintMm(tolerances);
   const side = (section: number, full: number): number =>
     config.addReinforcementPedestal
@@ -247,18 +279,22 @@ function carveCapOnlyFigure(
   outerBase.dispose();
 
   const outerCap = geometryFromPositions(prism(padW * 0.96, padD * 0.96, radius * 0.9, capBaseHeightMm, 0.3));
-  const capBody = takePositions(buildMxCapFromOuterSolid(outerCap, tolerances));
+  const capBody = takePositions(buildMxCapFromOuterSolid(outerCap, tolerances, { selfSupportingRoof }));
   outerCap.dispose();
 
-  const seat = new THREE.Matrix4().makeTranslation(0, 0, capBaseHeightMm - CAP_ONLY_SINK_MM).multiply(placement);
-  const figure = source.shells.map((s) => transformShell(s, seat).pos);
+  let sourceShells = source.shells.map((s) => transformShell(s, placement));
+  if ((config.flatBottomTrimMm ?? 0) > 0) {
+    sourceShells = trimShellsAtGround(sourceShells);
+  }
+  const seat = new THREE.Matrix4().makeTranslation(0, 0, capBaseHeightMm - CAP_ONLY_SINK_MM);
+  const figure = sourceShells.map((s) => transformShell(s, seat).pos);
   const cap = finishPart([capBody, ...figure], 'tapa', warnings);
 
   return {
     base: finishPart([baseSolid], 'base', warnings),
     cap,
     baseCavity: createBaseCavity(tolerances, getBaseHeightMm(tolerances)),
-    capCavity: createCapCavity(tolerances),
+    capCavity: createCapCavity(tolerances, undefined, 0, selfSupportingRoof),
     warnings,
     bands: [
       { label: 'Base de Tapa', colorHex: config.baseColorHex, slot: 'mesh-base', heightMm: capBaseHeightMm },
@@ -343,13 +379,27 @@ export function convertExternalMeshToClicker(
   tolerances: SwitchTolerances,
   keyring: KeyringConfig,
   infillFactor = 0.45,
+  magnet?: MagnetConfig,
 ): ClickerBuildResult {
   const carved = carveFigure(sourceGeometry, config, tolerances);
 
   const { base } = carved;
   base.anchors ??= measureKeyringAnchors(base.positions, getKeyringHeightMm(base.heightMm));
   const lug = carveAddon(createKeyringGeometry(keyring, base.anchors, base.heightMm), carved.baseCavity);
-  const baseGeometry = assemble(base, lug);
+  let baseGeometry = assemble(base, lug);
+  const magnetWarnings: string[] = [];
+  if (magnet?.enabled) {
+    const pocketed = applyMagnetPocketToBase(baseGeometry, tolerances, magnet, {
+      switchStyle: config.switchStyle,
+      clickGapMm: config.clickGapMm,
+      switchPositionsX: [0],
+    });
+    if (pocketed.geometry !== baseGeometry) {
+      baseGeometry.dispose();
+      baseGeometry = pocketed.geometry;
+    }
+    magnetWarnings.push(...pocketed.warnings);
+  }
 
   let capGeometry = assemble(carved.cap, null);
   const crown = carveAddon(createCrownKeyringGeometry(keyring, capGeometry), carved.capCavity);
@@ -360,6 +410,7 @@ export function convertExternalMeshToClicker(
 
   const warnings = [
     ...carved.warnings,
+    ...magnetWarnings,
     ...validateGeometry(baseGeometry).warnings,
     ...validateGeometry(capGeometry).warnings,
   ];
@@ -372,6 +423,7 @@ export function convertExternalMeshToClicker(
     plateDepthMm: config.convertMode === 'split' ? figurePocketDepth(config) : 0,
     keyringAnchors: base.anchors,
     capBodyVertexCount: carved.cap.positions.length / 3,
+    switchPositionsX: [0],
     estimatedVolumeCm3: metrics.volumeCm3,
     estimatedGramsPLA: metrics.gramsPLA,
     warnings,

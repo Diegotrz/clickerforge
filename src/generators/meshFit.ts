@@ -311,6 +311,8 @@ export function computeMeshTransformSummary(
     ? new SwitchFit(sections, getFitPlanes(config, tolerances), rawCutZ, switchOffset, source.shells.length > 1)
     : null;
 
+  const flatBottomTrimMm = clamp(config.flatBottomTrimMm || 0, 0, 3.0);
+
   let scaleFactor: number;
   if (!config.autoScaleToSwitch) {
     scaleFactor = clamp(config.targetSizeMm || 36, 25, 85) / Math.max(rawW, rawD);
@@ -322,10 +324,11 @@ export function computeMeshTransformSummary(
     );
     scaleFactor = Math.min(scaleFactor, MAX_AUTO_SIZE_MM / Math.max(rawW, rawD));
   } else {
-    const byHeight = Math.max(
-      minLowerHeightMm / (rawH * cutRatio),
-      MIN_FIGURE_CAP_HEIGHT_MM / (rawH * (1 - cutRatio)),
+    const minTotalTrimmedHeight = Math.max(
+      minLowerHeightMm / cutRatio,
+      MIN_FIGURE_CAP_HEIGHT_MM / (1 - cutRatio),
     );
+    const byHeight = (minTotalTrimmedHeight + flatBottomTrimMm) / rawH;
     const largest = Math.max(byHeight, MAX_AUTO_SIZE_MM / Math.max(rawW, rawD));
     let best = fit.smallestScale(byHeight, largest, center);
     if (best === null || best > byHeight * 1.03) {
@@ -345,7 +348,9 @@ export function computeMeshTransformSummary(
       );
   }
 
-  const heightMm = rawH * scaleFactor;
+  const rawHeightMm = rawH * scaleFactor;
+  const effectiveTrimMm = Math.min(flatBottomTrimMm, Math.max(0, rawHeightMm - 2));
+  const heightMm = Math.max(1, rawHeightMm - effectiveTrimMm);
   const lowerHeightMm = isSplit ? heightMm * cutRatio : minLowerHeightMm;
   const upperHeightMm = isSplit ? heightMm - lowerHeightMm : heightMm;
   const minWallMm = fit ? fit.minimumWall(scaleFactor, center) : TARGET_WALL_MM;
@@ -359,7 +364,7 @@ export function computeMeshTransformSummary(
     offsetMm: [
       -center[0] * scaleFactor - switchOffset[0],
       -center[1] * scaleFactor - switchOffset[1],
-      -min[2] * scaleFactor,
+      -min[2] * scaleFactor - effectiveTrimMm,
     ],
     centroidXYMm: center,
     sectionWidthMm: spanAround(xs, center[0]) * scaleFactor,

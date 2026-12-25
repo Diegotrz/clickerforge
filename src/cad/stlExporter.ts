@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type { ClickerBuildResult, SwitchTolerances } from '../types/clicker';
+import type { BatchPlateConfig, ClickerBuildResult, SwitchTolerances } from '../types/clicker';
+import { buildBatchPlateGeometry, type BatchPlatePartMode } from './batchPlate';
 import { getChamberDepthMm } from './mxLayout';
 import { estimatePrintMetrics } from './printMetrics';
 
@@ -109,6 +110,39 @@ function formatDimensionsMm(geometry: THREE.BufferGeometry): string {
   return `${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} mm`;
 }
 
+interface BatchInstructionInfo {
+  copies: number;
+  bedSizeMm: number;
+  totalWidthMm: number;
+  totalDepthMm: number;
+  fitsBed: boolean;
+  warnings: string[];
+}
+
+/**
+ * Exporta un archivo STL binario de lote para placa K1 Max (parejas, solo bases o solo tapas).
+ */
+export function exportBatchPartSTL(
+  baseGeometry: THREE.BufferGeometry,
+  capGeometry: THREE.BufferGeometry,
+  batchConfig: BatchPlateConfig,
+  partMode: BatchPlatePartMode,
+  headerText?: string,
+): { buffer: ArrayBuffer; warnings: string[]; fitsBed: boolean } {
+  const built = buildBatchPlateGeometry(baseGeometry, capGeometry, batchConfig, partMode);
+  const label = partMode === 'pairs' ? 'PLACA' : partMode === 'bases' ? 'BASES' : 'TAPAS';
+  const buffer = exportGeometryToBinarySTL(
+    built.geometry,
+    headerText ?? `ClickerForge 3D - LOTE ${label} x${batchConfig.copies} (mm, +Z up)`,
+  );
+  built.geometry.dispose();
+  return {
+    buffer,
+    warnings: built.warnings,
+    fitsBed: built.fitsBed,
+  };
+}
+
 /**
  * Genera guía de laminado e impresión en español para OrcaSlicer / Creality K1 Max,
  * incluyendo perfil recomendado, orientación sin soportes y lista exacta de pausas M600.
@@ -117,10 +151,12 @@ export function generateOrcaSlicerInstructions(
   projectName: string,
   result: ClickerBuildResult,
   tolerances: SwitchTolerances,
+  batchInfo?: BatchInstructionInfo,
 ): string {
   const metrics = estimatePrintMetrics(result.baseGeometry, result.capGeometry);
   const pauseLayers = result.colorLayers.slice(1);
   const layerH = tolerances.layerHeightMm;
+  const allWarnings = [...result.warnings, ...(batchInfo?.warnings ?? [])];
 
   const lines: string[] = [
     '================================================================',
@@ -186,10 +222,24 @@ export function generateOrcaSlicerInstructions(
   lines.push(`   - Diámetro exterior vástago: ${tolerances.stemOuterDiameterMm.toFixed(2)} mm`);
   lines.push(`   - Holgura de recorrido: ${tolerances.capTravelClearanceMm.toFixed(2)} mm`);
 
-  if (result.warnings.length > 0) {
+  if (batchInfo) {
     lines.push('');
-    lines.push('6. ADVERTENCIAS DEL GENERADOR');
-    for (const w of result.warnings) {
+    lines.push('6. LOTE DE IMPRESIÓN K1 MAX');
+    lines.push(`   - Copias en placa: ×${batchInfo.copies}`);
+    lines.push(
+      `   - Área ocupada (parejas): ${batchInfo.totalWidthMm.toFixed(1)} x ${batchInfo.totalDepthMm.toFixed(1)} mm (cama ${batchInfo.bedSizeMm} x ${batchInfo.bedSizeMm} mm)`,
+    );
+    lines.push(`   - Estado de cama: ${batchInfo.fitsBed ? 'Cabe en la placa K1 Max' : 'EXCEDE la cama K1 Max'}`);
+    lines.push(`   - Archivos incluidos:`);
+    lines.push(`     · lote_placa_k1_x${batchInfo.copies}.stl (parejas base + tapa)`);
+    lines.push(`     · lote_bases_x${batchInfo.copies}.stl (solo bases)`);
+    lines.push(`     · lote_tapas_x${batchInfo.copies}.stl (solo tapas, para pausas M600 por color)`);
+  }
+
+  if (allWarnings.length > 0) {
+    lines.push('');
+    lines.push(`${batchInfo ? '7' : '6'}. ADVERTENCIAS DEL GENERADOR`);
+    for (const w of allWarnings) {
       lines.push(`   - [!] ${w}`);
     }
   }
@@ -201,11 +251,13 @@ export function generateOrcaSlicerInstructions(
 
 /**
  * Empaqueta base.stl, tapa.stl e instrucciones_orcaslicer.txt en un archivo .ZIP.
+ * Cuando `batchConfig.copies > 1`, añade también los STL de lote para placa K1 Max.
  */
 export async function exportClickerZipPack(
   projectName: string,
   result: ClickerBuildResult,
   tolerances: SwitchTolerances,
+  batchConfig?: BatchPlateConfig,
 ): Promise<Blob> {
   const safeName = sanitizeFilename(projectName);
   const { default: JSZip } = await import('jszip');
@@ -219,7 +271,51 @@ export async function exportClickerZipPack(
     result.capGeometry,
     `ClickerForge 3D - ${safeName} - TAPA (mm, +Z up)`,
   );
-  const instructions = generateOrcaSlicerInstructions(projectName, result, tolerances);
+
+  let batchInfo: BatchInstructionInfo | undefined;
+  if (batchConfig && batchConfig.copies > 1) {
+    const copies = batchConfig.copies;
+    const pairs = buildBatchPlateGeometry(result.baseGeometry, result.capGeometry, batchConfig, 'pairs');
+    const bases = buildBatchPlateGeometry(result.baseGeometry, result.capGeometry, batchConfig, 'bases');
+    const caps = buildBatchPlateGeometry(result.baseGeometry, result.capGeometry, batchConfig, 'caps');
+
+    zip.file(
+      `lote_placa_k1_x${copies}.stl`,
+      exportGeometryToBinarySTL(
+        pairs.geometry,
+        `ClickerForge 3D - ${safeName} - LOTE PLACA x${copies} (mm, +Z up)`,
+      ),
+    );
+    zip.file(
+      `lote_bases_x${copies}.stl`,
+      exportGeometryToBinarySTL(
+        bases.geometry,
+        `ClickerForge 3D - ${safeName} - LOTE BASES x${copies} (mm, +Z up)`,
+      ),
+    );
+    zip.file(
+      `lote_tapas_x${copies}.stl`,
+      exportGeometryToBinarySTL(
+        caps.geometry,
+        `ClickerForge 3D - ${safeName} - LOTE TAPAS x${copies} (mm, +Z up)`,
+      ),
+    );
+
+    batchInfo = {
+      copies,
+      bedSizeMm: batchConfig.bedSizeMm,
+      totalWidthMm: pairs.layout.totalWidthMm,
+      totalDepthMm: pairs.layout.totalDepthMm,
+      fitsBed: pairs.fitsBed,
+      warnings: pairs.warnings,
+    };
+
+    pairs.geometry.dispose();
+    bases.geometry.dispose();
+    caps.geometry.dispose();
+  }
+
+  const instructions = generateOrcaSlicerInstructions(projectName, result, tolerances, batchInfo);
 
   zip.file('base.stl', baseStl);
   zip.file('tapa.stl', capStl);

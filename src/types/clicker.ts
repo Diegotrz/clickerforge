@@ -80,6 +80,50 @@ export const DEFAULT_KEYRING: KeyringConfig = {
   rotateZDeg: 0,
 };
 
+/** Configuración del bolsillo inferior (Z = 0) para imán de neodimio en la base. */
+export interface MagnetConfig {
+  enabled: boolean;
+  diameterMm: number;
+  depthMm: number;
+  clearanceMm: number;
+}
+
+export const DEFAULT_MAGNET: MagnetConfig = {
+  enabled: false,
+  diameterMm: 6,
+  depthMm: 2,
+  clearanceMm: 0.25,
+};
+
+/** Cantidad de switches MX en fila (1×1, 2×1, 3×1, 4×1). */
+export type SwitchCount = 1 | 2 | 3 | 4;
+
+/** Paso estándar entre centros de teclas mecánicas MX (0.75 in = 19.05 mm). */
+export const MX_SWITCH_PITCH_MM = 19.05;
+
+/** Calcula los centros X simétricos (mm) para `count` switches MX en fila. */
+export function computeSwitchPositionsX(count: SwitchCount | number): number[] {
+  const n = Math.max(1, Math.min(4, Math.round(count || 1)));
+  if (n === 1) return [0];
+  const start = -((n - 1) * MX_SWITCH_PITCH_MM) / 2;
+  return Array.from({ length: n }, (_, i) => Number((start + i * MX_SWITCH_PITCH_MM).toFixed(4)));
+}
+
+/** Copias en lote para impresión en placa Creality K1 Max. */
+export type BatchCopies = 1 | 4 | 6 | 9;
+
+export interface BatchPlateConfig {
+  copies: BatchCopies;
+  spacingMm: number;
+  bedSizeMm: number;
+}
+
+export const DEFAULT_BATCH_PLATE: BatchPlateConfig = {
+  copies: 1,
+  spacingMm: 5,
+  bedSizeMm: 300,
+};
+
 export type ClickerMode = 'template' | 'image25d' | 'mesh3d';
 
 export interface ColorLayerSpec {
@@ -119,6 +163,8 @@ export interface ClickerBuildResult {
   plateDepthMm?: number;
   /** Vértices de la tapa sin la argolla de coronilla, que va al final del buffer. */
   capBodyVertexCount?: number;
+  /** Centros X (mm) de cada switch MX (longitud 1 a 4 para renderizado Multi-Switch en 3D). */
+  switchPositionsX?: number[];
   estimatedVolumeCm3: number;
   estimatedGramsPLA: number;
   warnings: string[];
@@ -139,6 +185,8 @@ export type InitialsBadgeShape = 'rounded' | 'shield';
 export interface TemplateConfig {
   templateId: TemplateId;
   scaleMm: number;
+  /** Número de switches MX en fila (1×1, 2×1, 3×1, 4×1). */
+  switchCount: SwitchCount;
   baseColorHex: string;
   primaryCapColorHex: string;
   accentColorHex: string;
@@ -171,6 +219,10 @@ export interface Mesh3DConfig {
   targetSizeMm: number;
   convertMode: MeshConvertMode;
   cutRatio: number;
+  /** Recorte inferior para aplanar figuras con base redondeada en Z = 0 (rango 0 a 3.0 mm). */
+  flatBottomTrimMm: number;
+  /** Techo interior progresivo a 45° en el bolsillo de la tapa para imprimir sin soportes. */
+  selfSupportingRoof: boolean;
   rotateXDeg: number;
   rotateYDeg: number;
   rotateZDeg: number;
@@ -188,7 +240,7 @@ export interface MeshTransformSummary {
   depthMm: number;
   heightMm: number;
   cutZMm: number;
-  /** Traslación final aplicada a la malla rotada y escalada para centrar la sección en (0,0) y apoyar minZ=0. */
+  /** Traslación final aplicada a la malla rotada y escalada para centrar la sección en (0,0) y apoyar minZ=0 (o -flatBottomTrimMm). */
   offsetMm: [number, number, number];
   centroidXYMm: [number, number];
   sectionWidthMm: number;
@@ -207,6 +259,7 @@ export interface WorkshopCostConfig {
   filamentPricePerKgQ: number;
   switchCostQ: number;
   keyringCostQ: number;
+  magnetCostQ: number;
   infillFactor: number;
   saleMarkupMultiplier: number;
 }
@@ -215,6 +268,7 @@ export const DEFAULT_WORKSHOP_COST: WorkshopCostConfig = {
   filamentPricePerKgQ: 180,
   switchCostQ: 2.5,
   keyringCostQ: 1.0,
+  magnetCostQ: 1.5,
   infillFactor: 0.45,
   saleMarkupMultiplier: 3.0,
 };

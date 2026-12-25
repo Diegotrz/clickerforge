@@ -4,6 +4,7 @@ import type {
   ClickerBuildResult,
   Image25DConfig,
   KeyringConfig,
+  MagnetConfig,
   Mesh3DConfig,
   SwitchTolerances,
   TemplateConfig,
@@ -22,6 +23,7 @@ interface CommonRequest {
   jobId: number;
   tolerances: SwitchTolerances;
   keyring: KeyringConfig;
+  magnet?: MagnetConfig;
   infillFactor: number;
 }
 
@@ -70,7 +72,13 @@ function serializeGeometry(geometry: THREE.BufferGeometry): SerializedGeometryBu
 
 function build(req: CsgWorkerRequest): ClickerBuildResult {
   if (req.mode === 'template') {
-    return buildTemplateClicker(req.templateConfig, req.tolerances, req.keyring, req.infillFactor);
+    return buildTemplateClicker(
+      req.templateConfig,
+      req.tolerances,
+      req.keyring,
+      req.infillFactor,
+      req.magnet,
+    );
   }
   if (req.mode === 'image25d') {
     return buildImage25DClickerFromGrid(
@@ -79,6 +87,7 @@ function build(req: CsgWorkerRequest): ClickerBuildResult {
       req.tolerances,
       req.keyring,
       req.infillFactor,
+      req.magnet,
     );
   }
   if (req.sourcePositions) {
@@ -95,6 +104,7 @@ function build(req: CsgWorkerRequest): ClickerBuildResult {
     req.tolerances,
     req.keyring,
     req.infillFactor,
+    req.magnet,
   );
 }
 

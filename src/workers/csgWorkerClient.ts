@@ -4,6 +4,7 @@ import type {
   ClickerBuildResult,
   Image25DConfig,
   KeyringConfig,
+  MagnetConfig,
   Mesh3DConfig,
   SwitchTolerances,
   TemplateConfig,
@@ -25,6 +26,7 @@ function buildGeometryFromBuffers(buffers: SerializedGeometryBuffers): THREE.Buf
 interface CommonJobInput {
   tolerances: SwitchTolerances;
   keyring: KeyringConfig;
+  magnet?: MagnetConfig;
   infillFactor: number;
 }
 

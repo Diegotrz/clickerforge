@@ -25,6 +25,8 @@ export const MESH_CONFIG: Mesh3DConfig = {
   targetSizeMm: 36,
   convertMode: 'split',
   cutRatio: 0.48,
+  flatBottomTrimMm: 0,
+  selfSupportingRoof: true,
   rotateXDeg: 0,
   rotateYDeg: 0,
   rotateZDeg: 0,
@@ -40,6 +42,7 @@ export function templateConfigFor(meta: TemplateMeta, overrides: Partial<Templat
   return {
     templateId: meta.id,
     scaleMm: meta.defaultScaleMm,
+    switchCount: 1,
     baseColorHex: '#111111',
     primaryCapColorHex: '#222222',
     accentColorHex: '#333333',

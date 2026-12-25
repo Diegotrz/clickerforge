@@ -39,15 +39,20 @@ import { TEMPLATE_CATALOG } from './generators/templateCatalog';
 import { loadTolerancePresets, saveTolerancePresets } from './utils/tolerancePresets';
 import { CsgWorkerClient } from './workers/csgWorkerClient';
 import {
+  DEFAULT_BATCH_PLATE,
   DEFAULT_KEYRING,
+  DEFAULT_MAGNET,
   DEFAULT_TOLERANCES,
   DEFAULT_TOLERANCE_PRESET,
   DEFAULT_WORKSHOP_COST,
+  type BatchCopies,
+  type BatchPlateConfig,
   type ClickerBuildResult,
   type ClickerMode,
   type ColorSlot,
   type Image25DConfig,
   type KeyringConfig,
+  type MagnetConfig,
   type Mesh3DConfig,
   type SwitchTolerances,
   type TemplateConfig,
@@ -61,11 +66,14 @@ const ToleranceModal = lazy(() => import('./components/ToleranceModal'));
 
 const WORKSHOP_COST_STORAGE_KEY = 'clickerforge_workshop_cost_v1';
 
+const BATCH_COPIES_OPTIONS: ReadonlyArray<BatchCopies> = [1, 4, 6, 9];
+
 const INITIAL_TEMPLATE = TEMPLATE_CATALOG[0];
 
 const INITIAL_TEMPLATE_CONFIG: TemplateConfig = {
   templateId: INITIAL_TEMPLATE.id,
   scaleMm: INITIAL_TEMPLATE.defaultScaleMm,
+  switchCount: 1,
   baseColorHex: INITIAL_TEMPLATE.defaultColors.base,
   primaryCapColorHex: INITIAL_TEMPLATE.defaultColors.primary,
   accentColorHex: INITIAL_TEMPLATE.defaultColors.accent,
@@ -95,6 +103,8 @@ const INITIAL_MESH_CONFIG: Mesh3DConfig = {
   targetSizeMm: 36,
   convertMode: 'split',
   cutRatio: 0.48,
+  flatBottomTrimMm: 0,
+  selfSupportingRoof: true,
   rotateXDeg: 0,
   rotateYDeg: 0,
   rotateZDeg: 0,
@@ -127,6 +137,8 @@ const MESH_SHAPE_KEYS = [
   'targetSizeMm',
   'convertMode',
   'cutRatio',
+  'flatBottomTrimMm',
+  'selfSupportingRoof',
   'rotateXDeg',
   'rotateYDeg',
   'rotateZDeg',
@@ -159,6 +171,7 @@ function loadWorkshopCostConfig(): WorkshopCostConfig {
       ),
       switchCostQ: clampNum(parsed.switchCostQ, DEFAULT_WORKSHOP_COST.switchCostQ, 0, 200),
       keyringCostQ: clampNum(parsed.keyringCostQ, DEFAULT_WORKSHOP_COST.keyringCostQ, 0, 200),
+      magnetCostQ: clampNum(parsed.magnetCostQ, DEFAULT_WORKSHOP_COST.magnetCostQ, 0, 200),
       infillFactor: clampNum(parsed.infillFactor, DEFAULT_WORKSHOP_COST.infillFactor, 0.2, 1.0),
       saleMarkupMultiplier: clampNum(
         parsed.saleMarkupMultiplier,
@@ -227,6 +240,8 @@ export function App() {
   const [keyring, setKeyring] = useState<KeyringConfig>(DEFAULT_KEYRING);
   const [committedKeyring, setCommittedKeyring] = useState<KeyringConfig>(DEFAULT_KEYRING);
   const [isKeyringDragging, setIsKeyringDragging] = useState(false);
+  const [magnet, setMagnet] = useState<MagnetConfig>(DEFAULT_MAGNET);
+  const [batchConfig, setBatchConfig] = useState<BatchPlateConfig>(DEFAULT_BATCH_PLATE);
 
   const [presets, setPresets] = useState<TolerancePreset[]>(() => loadTolerancePresets());
   const [activePresetId, setActivePresetId] = useState<string>(DEFAULT_TOLERANCE_PRESET.id);
@@ -286,7 +301,12 @@ export function App() {
 
   // Un modelo o modo nuevo se encuadra al llegar su malla; ajustar controles no mueve la cámara
   const subjectRef = useRef('');
-  subjectRef.current = mode === 'mesh3d' ? `mesh3d|${meshKey}` : mode;
+  subjectRef.current =
+    mode === 'mesh3d'
+      ? `mesh3d|${meshKey}`
+      : mode === 'template'
+        ? `template|${templateConfig.switchCount}`
+        : mode;
   const framedSubjectRef = useRef(subjectRef.current);
 
   const liveInfillRef = useRef<number>(costConfig.infillFactor);
@@ -454,6 +474,7 @@ export function App() {
       ? [
           templateConfig.templateId,
           templateConfig.scaleMm,
+          templateConfig.switchCount,
           templateConfig.reliefHeightMm,
           // El texto solo cambia la malla de la placa de iniciales
           templateConfig.templateId === 'custom-initials'
@@ -482,6 +503,7 @@ export function App() {
         const common = {
           tolerances,
           keyring: committedKeyring,
+          magnet,
           infillFactor: liveInfillRef.current,
         };
         setIsBuilding(true);
@@ -507,7 +529,7 @@ export function App() {
       mode === 'mesh3d' ? 80 : 120
     );
     return () => window.clearTimeout(timer);
-  }, [mode, shapeKey, shapeSource, tolerances, committedKeyring]);
+  }, [mode, shapeKey, shapeSource, tolerances, committedKeyring, magnet]);
 
   // Colores e infill en vivo, sin recalcular la malla
   const buildResult = useMemo<ClickerBuildResult | null>(() => {
@@ -540,40 +562,70 @@ export function App() {
     meshConfig.capColorHex,
   ]);
 
-  // Métricas Taller 3D (Q)
+  // Métricas Taller 3D (Q) multiplicadas por lote K1 Max, switches e imanes
   const workshopEstimate = useMemo(() => {
+    const copies = batchConfig.copies;
+    const switchesPerUnit = mode === 'template' ? templateConfig.switchCount : 1;
+    const magnetsPerUnit = magnet.enabled ? (switchesPerUnit > 1 ? 2 : 1) : 0;
+
     if (!buildResult) {
       return {
+        copies,
+        switchesPerUnit,
+        magnetsPerUnit,
         volumeCm3: 0,
         gramsPLA: 0,
         estimatedMinutesK1Max: 0,
         filamentCostQ: 0,
-        switchCostQ: costConfig.switchCostQ,
-        keyringCostQ: keyring.enabled ? costConfig.keyringCostQ : 0,
+        switchCostQ: copies * switchesPerUnit * costConfig.switchCostQ,
+        keyringCostQ: keyring.enabled ? copies * costConfig.keyringCostQ : 0,
+        magnetCostQ: copies * magnetsPerUnit * costConfig.magnetCostQ,
         totalCostQ: 0,
         suggestedPriceQ: 0,
       };
     }
 
     const volumeCm3 = buildResult.estimatedVolumeCm3;
-    const gramsPLA = volumeCm3 * 1.24 * costConfig.infillFactor;
-    const estimatedMinutesK1Max = estimateMinutesK1Max(volumeCm3, costConfig.infillFactor);
-    const filamentCostQ = (gramsPLA / 1000) * costConfig.filamentPricePerKgQ;
-    const keyringCostQ = keyring.enabled ? costConfig.keyringCostQ : 0;
-    const totalCostQ = filamentCostQ + costConfig.switchCostQ + keyringCostQ;
+    const singleGrams = volumeCm3 * 1.24 * costConfig.infillFactor;
+    const gramsPLA = singleGrams * copies;
+    const estimatedMinutesK1Max = estimateMinutesK1Max(volumeCm3 * copies, costConfig.infillFactor);
+    const singleFilamentCostQ = (singleGrams / 1000) * costConfig.filamentPricePerKgQ;
+    const filamentCostQ = copies * singleFilamentCostQ;
+    const singleKeyringCostQ = keyring.enabled ? costConfig.keyringCostQ : 0;
+    const keyringCostQ = copies * singleKeyringCostQ;
+    const switchCostQ = copies * switchesPerUnit * costConfig.switchCostQ;
+    const magnetCostQ = copies * magnetsPerUnit * costConfig.magnetCostQ;
+    const totalCostQ =
+      copies *
+      (singleFilamentCostQ +
+        switchesPerUnit * costConfig.switchCostQ +
+        singleKeyringCostQ +
+        magnetsPerUnit * costConfig.magnetCostQ);
     const suggestedPriceQ = totalCostQ * costConfig.saleMarkupMultiplier;
 
     return {
+      copies,
+      switchesPerUnit,
+      magnetsPerUnit,
       volumeCm3,
       gramsPLA,
       estimatedMinutesK1Max,
       filamentCostQ,
-      switchCostQ: costConfig.switchCostQ,
+      switchCostQ,
       keyringCostQ,
+      magnetCostQ,
       totalCostQ,
       suggestedPriceQ,
     };
-  }, [buildResult, costConfig, keyring.enabled]);
+  }, [
+    buildResult,
+    costConfig,
+    keyring.enabled,
+    batchConfig.copies,
+    mode,
+    templateConfig.switchCount,
+    magnet.enabled,
+  ]);
 
   // Handlers de plantillas
   const handleSelectTemplate = useCallback((templateId: TemplateId) => {
@@ -790,10 +842,31 @@ export function App() {
   const handleExportBaseSTL = useCallback(async () => {
     if (!buildResult) return;
     try {
+      const slug = sanitizeSlug(projectName);
+      if (batchConfig.copies > 1) {
+        const { exportBatchPartSTL, triggerBrowserDownload } = await import('./cad/stlExporter');
+        const { buffer, warnings, fitsBed } = exportBatchPartSTL(
+          buildResult.baseGeometry,
+          buildResult.capGeometry,
+          batchConfig,
+          'bases',
+          `ClickerForge 3D BASES x${batchConfig.copies} - ${slug}`
+        );
+        const filename = `${slug}-lote-bases-x${batchConfig.copies}.stl`;
+        triggerBrowserDownload(buffer, filename, 'application/octet-stream');
+        if (!fitsBed) {
+          showToast(
+            warnings[0] || `Lote de bases ×${batchConfig.copies} excede la cama K1 Max`,
+            'error'
+          );
+        } else {
+          showToast(`Bases ×${batchConfig.copies} descargadas: ${filename}`);
+        }
+        return;
+      }
       const { exportGeometryToBinarySTL, triggerBrowserDownload } = await import(
         './cad/stlExporter'
       );
-      const slug = sanitizeSlug(projectName);
       const buffer = exportGeometryToBinarySTL(
         buildResult.baseGeometry,
         `ClickerForge 3D BASE - ${slug}`
@@ -804,15 +877,36 @@ export function App() {
       const msg = err instanceof Error ? err.message : 'Error al exportar STL.';
       showToast(msg, 'error');
     }
-  }, [buildResult, projectName, showToast]);
+  }, [buildResult, projectName, batchConfig, showToast]);
 
   const handleExportCapSTL = useCallback(async () => {
     if (!buildResult) return;
     try {
+      const slug = sanitizeSlug(projectName);
+      if (batchConfig.copies > 1) {
+        const { exportBatchPartSTL, triggerBrowserDownload } = await import('./cad/stlExporter');
+        const { buffer, warnings, fitsBed } = exportBatchPartSTL(
+          buildResult.baseGeometry,
+          buildResult.capGeometry,
+          batchConfig,
+          'caps',
+          `ClickerForge 3D TAPAS x${batchConfig.copies} - ${slug}`
+        );
+        const filename = `${slug}-lote-tapas-x${batchConfig.copies}.stl`;
+        triggerBrowserDownload(buffer, filename, 'application/octet-stream');
+        if (!fitsBed) {
+          showToast(
+            warnings[0] || `Lote de tapas ×${batchConfig.copies} excede la cama K1 Max`,
+            'error'
+          );
+        } else {
+          showToast(`Tapas ×${batchConfig.copies} descargadas: ${filename}`);
+        }
+        return;
+      }
       const { exportGeometryToBinarySTL, triggerBrowserDownload } = await import(
         './cad/stlExporter'
       );
-      const slug = sanitizeSlug(projectName);
       const buffer = exportGeometryToBinarySTL(
         buildResult.capGeometry,
         `ClickerForge 3D TAPA - ${slug}`
@@ -823,7 +917,7 @@ export function App() {
       const msg = err instanceof Error ? err.message : 'Error al exportar STL.';
       showToast(msg, 'error');
     }
-  }, [buildResult, projectName, showToast]);
+  }, [buildResult, projectName, batchConfig, showToast]);
 
   const handleExportZip = useCallback(async () => {
     if (!buildResult || isExportingZip) return;
@@ -831,16 +925,24 @@ export function App() {
     try {
       const { exportClickerZipPack, triggerBrowserDownload } = await import('./cad/stlExporter');
       const slug = sanitizeSlug(projectName);
-      const blob = await exportClickerZipPack(slug, buildResult, tolerances);
-      triggerBrowserDownload(blob, `${slug}-pack-k1max.zip`, 'application/zip');
-      showToast(`Pack ZIP descargado`);
+      const blob = await exportClickerZipPack(slug, buildResult, tolerances, batchConfig);
+      const filename =
+        batchConfig.copies > 1
+          ? `${slug}-lote-x${batchConfig.copies}-pack-k1max.zip`
+          : `${slug}-pack-k1max.zip`;
+      triggerBrowserDownload(blob, filename, 'application/zip');
+      showToast(
+        batchConfig.copies > 1
+          ? `Pack Lote ×${batchConfig.copies} descargado`
+          : 'Pack ZIP descargado'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error al empaquetar ZIP.';
       showToast(msg, 'error');
     } finally {
       setIsExportingZip(false);
     }
-  }, [buildResult, isExportingZip, projectName, tolerances, showToast]);
+  }, [buildResult, isExportingZip, projectName, tolerances, batchConfig, showToast]);
 
   const handleExportToleranceTest = useCallback(
     async (overrideTolerances?: SwitchTolerances) => {
@@ -912,6 +1014,7 @@ export function App() {
           isBuilding={isBuilding}
           buildingLabel={mode === 'mesh3d' ? 'Calculando corte…' : 'Construyendo…'}
           baseColorHex={activeBaseColorHex}
+          batchConfig={batchConfig}
           meshLivePreview={meshLivePreview}
           keyringLivePreview={keyringLivePreview}
           leftOpen={leftOpen}
@@ -1243,6 +1346,8 @@ export function App() {
           onKeyringCommitImmediate={handleKeyringCommitImmediate}
           onKeyringSliderStart={handleKeyringSliderStart}
           onKeyringSliderCommit={handleKeyringSliderCommit}
+          magnet={magnet}
+          onMagnetChange={setMagnet}
           tolerances={tolerances}
           activePresetName={activePresetName}
           onOpenToleranceModal={handleOpenToleranceModal}
@@ -1271,6 +1376,27 @@ export function App() {
                 {Math.round(costConfig.infillFactor * 100)}% rell.
               </span>
             </div>
+
+            {(workshopEstimate.copies > 1 || workshopEstimate.switchesPerUnit > 1) && (
+              <p
+                data-testid="batch-metrics-hint"
+                className="font-mono text-[11px] text-accent tabular-nums"
+              >
+                {[
+                  workshopEstimate.copies > 1 ? `×${workshopEstimate.copies} uds` : null,
+                  workshopEstimate.switchesPerUnit > 1
+                    ? `${workshopEstimate.copies * workshopEstimate.switchesPerUnit} switches`
+                    : workshopEstimate.copies > 1
+                      ? `${workshopEstimate.copies} switches`
+                      : null,
+                  workshopEstimate.magnetsPerUnit > 0
+                    ? `${workshopEstimate.copies * workshopEstimate.magnetsPerUnit} imanes`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            )}
 
             {/* Grilla compacta de 3 métricas con divisores hairline */}
             <div className="grid grid-cols-3 divide-x divide-white/[0.06]">
@@ -1334,7 +1460,12 @@ export function App() {
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Switch MX azul</span>
+                    <span>
+                      Switch MX azul
+                      {workshopEstimate.copies * workshopEstimate.switchesPerUnit > 1
+                        ? ` ×${workshopEstimate.copies * workshopEstimate.switchesPerUnit}`
+                        : ''}
+                    </span>
                     <span className="font-mono text-ink tabular-nums">
                       Q {workshopEstimate.switchCostQ.toFixed(2)}
                     </span>
@@ -1345,77 +1476,113 @@ export function App() {
                       Q {workshopEstimate.keyringCostQ.toFixed(2)}
                     </span>
                   </div>
+                  {magnet.enabled && (
+                    <div className="flex justify-between">
+                      <span>
+                        Imán neodimio
+                        {workshopEstimate.copies * workshopEstimate.magnetsPerUnit > 1
+                          ? ` ×${workshopEstimate.copies * workshopEstimate.magnetsPerUnit}`
+                          : ''}
+                      </span>
+                      <span className="font-mono text-ink tabular-nums">
+                        Q {workshopEstimate.magnetCostQ.toFixed(2)}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-ink-secondary">PLA/kg (Q)</span>
-                    <input
-                      type="number"
-                      min={50}
-                      max={800}
-                      step={5}
-                      value={costConfig.filamentPricePerKgQ}
-                      onChange={(e) =>
-                        setCostConfig((c) => ({
-                          ...c,
-                          filamentPricePerKgQ: Math.max(0, parseFloat(e.target.value) || 0),
-                        }))
-                      }
-                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-ink-secondary">Switch (Q)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={50}
-                      step={0.25}
-                      value={costConfig.switchCostQ}
-                      onChange={(e) =>
-                        setCostConfig((c) => ({
-                          ...c,
-                          switchCostQ: Math.max(0, parseFloat(e.target.value) || 0),
-                        }))
-                      }
-                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-ink-secondary">Argolla (Q)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={30}
-                      step={0.25}
-                      value={costConfig.keyringCostQ}
-                      onChange={(e) =>
-                        setCostConfig((c) => ({
-                          ...c,
-                          keyringCostQ: Math.max(0, parseFloat(e.target.value) || 0),
-                        }))
-                      }
-                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="block text-[11px] text-ink-secondary">Margen (×)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      step={0.25}
-                      value={costConfig.saleMarkupMultiplier}
-                      onChange={(e) =>
-                        setCostConfig((c) => ({
-                          ...c,
-                          saleMarkupMultiplier: Math.max(1, parseFloat(e.target.value) || 1),
-                        }))
-                      }
-                      className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
-                    />
-                  </label>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <label className="space-y-1">
+                      <span className="block truncate text-[11px] text-ink-secondary">Switch (Q)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={0.25}
+                        value={costConfig.switchCostQ}
+                        onChange={(e) =>
+                          setCostConfig((c) => ({
+                            ...c,
+                            switchCostQ: Math.max(0, parseFloat(e.target.value) || 0),
+                          }))
+                        }
+                        className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block truncate text-[11px] text-ink-secondary">Argolla (Q)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={30}
+                        step={0.25}
+                        value={costConfig.keyringCostQ}
+                        onChange={(e) =>
+                          setCostConfig((c) => ({
+                            ...c,
+                            keyringCostQ: Math.max(0, parseFloat(e.target.value) || 0),
+                          }))
+                        }
+                        className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block truncate text-[11px] text-ink-secondary">Imán (Q)</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={0.25}
+                        data-testid="magnet-cost-input"
+                        value={costConfig.magnetCostQ}
+                        onChange={(e) =>
+                          setCostConfig((c) => ({
+                            ...c,
+                            magnetCostQ: Math.max(0, parseFloat(e.target.value) || 0),
+                          }))
+                        }
+                        className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-ink-secondary">PLA/kg (Q)</span>
+                      <input
+                        type="number"
+                        min={50}
+                        max={800}
+                        step={5}
+                        value={costConfig.filamentPricePerKgQ}
+                        onChange={(e) =>
+                          setCostConfig((c) => ({
+                            ...c,
+                            filamentPricePerKgQ: Math.max(0, parseFloat(e.target.value) || 0),
+                          }))
+                        }
+                        className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-ink-secondary">Margen (×)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        step={0.25}
+                        value={costConfig.saleMarkupMultiplier}
+                        onChange={(e) =>
+                          setCostConfig((c) => ({
+                            ...c,
+                            saleMarkupMultiplier: Math.max(1, parseFloat(e.target.value) || 1),
+                          }))
+                        }
+                        className="w-full rounded-md border border-white/[0.12] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-ink focus:border-accent"
+                      />
+                    </label>
+                  </div>
                 </div>
 
                 <SliderField
@@ -1447,7 +1614,7 @@ export function App() {
           </div>
         </div>
 
-        {/* Estado CAD + Exportación fija abajo */}
+        {/* Estado CAD + Lote K1 Max + Exportación fija abajo */}
         <div className="shrink-0 space-y-2 border-t border-white/[0.08] p-3">
           {/* Mesh Status micro-row */}
           <div
@@ -1488,6 +1655,43 @@ export function App() {
             )}
           </div>
 
+          {/* Selector compacto de lote para Creality K1 Max */}
+          <div className="space-y-1">
+            <span className="block text-[11px] font-medium text-ink-secondary">
+              Lote K1 Max
+            </span>
+            <div
+              className="grid grid-cols-4 gap-1 rounded-xl bg-white/[0.04] p-0.5 ring-1 ring-white/[0.08]"
+              role="group"
+              aria-label="Cantidad de copias en lote K1 Max"
+            >
+              {BATCH_COPIES_OPTIONS.map((copies) => {
+                const active = batchConfig.copies === copies;
+                return (
+                  <button
+                    key={copies}
+                    type="button"
+                    data-testid={`batch-copies-${copies}`}
+                    aria-pressed={active}
+                    onClick={() =>
+                      setBatchConfig((prev) => ({
+                        ...prev,
+                        copies,
+                      }))
+                    }
+                    className={`min-h-[26px] rounded-lg py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-accent font-semibold text-accent-ink shadow-sm'
+                        : 'font-medium text-ink-secondary hover:text-ink'
+                    }`}
+                  >
+                    ×{copies}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <button
             type="button"
             data-testid="export-zip-btn"
@@ -1500,7 +1704,9 @@ export function App() {
             ) : (
               <Archive className="h-3.5 w-3.5" />
             )}
-            Descargar Pack (.ZIP)
+            {batchConfig.copies > 1
+              ? `Pack Lote ×${batchConfig.copies} (.ZIP)`
+              : 'Descargar Pack (.ZIP)'}
           </button>
 
           <div className="grid grid-cols-2 gap-1.5">
@@ -1512,7 +1718,7 @@ export function App() {
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
             >
               <Download className="h-3 w-3 text-ink-secondary" />
-              Base .STL
+              {batchConfig.copies > 1 ? `Bases ×${batchConfig.copies} .STL` : 'Base .STL'}
             </button>
             <button
               type="button"
@@ -1522,7 +1728,7 @@ export function App() {
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
             >
               <Download className="h-3 w-3 text-ink-secondary" />
-              Tapa .STL
+              {batchConfig.copies > 1 ? `Tapas ×${batchConfig.copies} .STL` : 'Tapa .STL'}
             </button>
           </div>
         </div>

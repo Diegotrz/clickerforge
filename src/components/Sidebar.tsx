@@ -15,8 +15,10 @@ import type {
   Image25DConfig,
   KeyringConfig,
   KeyringPosition,
+  MagnetConfig,
   Mesh3DConfig,
   MeshTransformSummary,
+  SwitchCount,
   SwitchTolerances,
   TemplateConfig,
   TemplateId,
@@ -178,6 +180,8 @@ export interface SidebarProps {
   onKeyringCommitImmediate: (next: KeyringConfig) => void;
   onKeyringSliderStart: () => void;
   onKeyringSliderCommit: () => void;
+  magnet: MagnetConfig;
+  onMagnetChange: (next: MagnetConfig) => void;
   tolerances: SwitchTolerances;
   activePresetName: string;
   onOpenToleranceModal: () => void;
@@ -197,6 +201,13 @@ const KEYRING_POSITIONS: ReadonlyArray<{
   { id: 'right', label: 'Der.', colSpanClass: 'col-span-3' },
 ];
 
+const SWITCH_COUNTS: ReadonlyArray<SwitchCount> = [1, 2, 3, 4];
+
+const MAGNET_PRESETS = [
+  { id: '6x2', label: '6×2 mm', diameterMm: 6, depthMm: 2 },
+  { id: '8x2', label: '8×2 mm', diameterMm: 8, depthMm: 2 },
+] as const;
+
 const INITIALS_SHAPES = [
   { id: 'rounded', label: 'Red.' },
   { id: 'shield', label: 'Esc.' },
@@ -213,7 +224,9 @@ const TEMPLATE_COLOR_FIELDS = [
   { key: 'detailColorHex', label: 'Detalle' },
 ] as const;
 
-type AccordionKey = 'model' | 'align' | 'keyring' | 'finish';
+const SUPPORTED_MESH_EXT_RE = /\.(stl|glb|gltf)$/i;
+
+type AccordionKey = 'model' | 'align' | 'keyring' | 'magnet' | 'finish';
 
 export const Sidebar = memo(function Sidebar({
   mode,
@@ -240,6 +253,8 @@ export const Sidebar = memo(function Sidebar({
   onKeyringCommitImmediate,
   onKeyringSliderStart,
   onKeyringSliderCommit,
+  magnet,
+  onMagnetChange,
   tolerances,
   activePresetName,
   onOpenToleranceModal,
@@ -249,12 +264,14 @@ export const Sidebar = memo(function Sidebar({
   const meshInputRef = useRef<HTMLInputElement | null>(null);
   const [imageDragActive, setImageDragActive] = useState(false);
   const [meshDragActive, setMeshDragActive] = useState(false);
+  const [meshFileError, setMeshFileError] = useState<string | null>(null);
 
   // Solo la primera sección abierta por defecto
   const [openSections, setOpenSections] = useState<Record<AccordionKey, boolean>>({
     model: true,
     align: false,
     keyring: false,
+    magnet: false,
     finish: false,
   });
 
@@ -270,6 +287,10 @@ export const Sidebar = memo(function Sidebar({
     setOpenSections((prev) => ({ ...prev, keyring: !prev.keyring }));
   }, []);
 
+  const toggleMagnet = useCallback(() => {
+    setOpenSections((prev) => ({ ...prev, magnet: !prev.magnet }));
+  }, []);
+
   const toggleFinish = useCallback(() => {
     setOpenSections((prev) => ({ ...prev, finish: !prev.finish }));
   }, []);
@@ -281,11 +302,22 @@ export const Sidebar = memo(function Sidebar({
     if (file) onUploadImageFile(file);
   };
 
+  const handleSelectMeshFile = (file: File) => {
+    if (!SUPPORTED_MESH_EXT_RE.test(file.name.trim())) {
+      setMeshFileError(
+        `Formato no soportado ("${file.name}"). Selecciona un archivo .STL, .GLB o .GLTF.`
+      );
+      return;
+    }
+    setMeshFileError(null);
+    onUploadMeshFile(file);
+  };
+
   const handleMeshDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setMeshDragActive(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) onUploadMeshFile(file);
+    if (file) handleSelectMeshFile(file);
   };
 
   const updateLayerColor = (index: number, hex: string) => {
@@ -348,63 +380,105 @@ export const Sidebar = memo(function Sidebar({
                 })}
               </div>
 
-              {templateConfig.templateId === 'custom-initials' ? (
-                <div className="space-y-2 border-t border-white/[0.07] pt-3">
-                  <div className="grid grid-cols-[1fr_auto] items-end gap-2">
-                    <div>
-                      <label
-                        htmlFor="initials-input"
-                        className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                      >
-                        Iniciales (máx. 3)
-                      </label>
-                      <input
-                        id="initials-input"
-                        type="text"
-                        maxLength={3}
-                        value={templateConfig.initialsText}
-                        onChange={(e) => {
+              {/* Multi-Switch selector (1×1 .. 4×1) */}
+              <div className="space-y-1.5 border-t border-white/[0.07] pt-3">
+                <span className="block text-[11px] font-medium text-ink-secondary">
+                  Switches
+                </span>
+                <div
+                  className="grid grid-cols-4 gap-1 rounded-xl bg-white/[0.04] p-1 ring-1 ring-white/[0.08]"
+                  role="group"
+                  aria-label="Cantidad de switches MX"
+                >
+                  {SWITCH_COUNTS.map((count) => {
+                    const active = templateConfig.switchCount === count;
+                    return (
+                      <button
+                        key={count}
+                        type="button"
+                        data-testid={`switch-count-${count}`}
+                        aria-pressed={active}
+                        onClick={() =>
                           onTemplateConfigChange({
                             ...templateConfig,
-                            initialsText: filterInitials(e.target.value),
-                          });
-                        }}
-                        placeholder="MX"
-                        className="min-h-[32px] w-full rounded-lg border border-white/[0.10] bg-white/[0.04] px-2.5 py-1.5 font-mono text-xs font-semibold tracking-widest text-ink placeholder:text-ink-secondary/60 focus:border-accent"
-                      />
-                    </div>
-                    <div
-                      className="flex rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/[0.08]"
-                      role="group"
-                      aria-label="Forma de insignia"
-                    >
-                      {INITIALS_SHAPES.map((shape) => {
-                        const active = templateConfig.initialsShape === shape.id;
-                        return (
-                          <button
-                            key={shape.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() =>
-                              onTemplateConfigChange({
-                                ...templateConfig,
-                                initialsShape: shape.id,
-                              })
-                            }
-                            className={`min-h-[28px] rounded-md px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
-                              active
-                                ? 'cf-glass-pill-active font-semibold text-ink'
-                                : 'font-medium text-ink-secondary hover:text-ink'
-                            }`}
-                          >
-                            {shape.label}
-                          </button>
-                        );
-                      })}
+                            switchCount: count,
+                          })
+                        }
+                        className={`min-h-[30px] rounded-lg py-1 font-mono text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-accent font-semibold text-accent-ink shadow-sm'
+                            : 'font-medium text-ink-secondary hover:text-ink'
+                        }`}
+                      >
+                        {count}×1
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {templateConfig.templateId === 'custom-initials' ? (() => {
+                const maxChars = templateConfig.switchCount > 1 ? templateConfig.switchCount : 3;
+                return (
+                  <div className="space-y-2 border-t border-white/[0.07] pt-3">
+                    <div className="grid grid-cols-[1fr_auto] items-end gap-2">
+                      <div>
+                        <label
+                          htmlFor="initials-input"
+                          className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                        >
+                          {templateConfig.switchCount > 1
+                            ? `Texto por tecla (máx. ${templateConfig.switchCount})`
+                            : 'Iniciales (máx. 3)'}
+                        </label>
+                        <input
+                          id="initials-input"
+                          type="text"
+                          maxLength={maxChars}
+                          value={templateConfig.initialsText.slice(0, maxChars)}
+                          onChange={(e) => {
+                            onTemplateConfigChange({
+                              ...templateConfig,
+                              initialsText: filterInitials(e.target.value, maxChars),
+                            });
+                          }}
+                          placeholder={templateConfig.switchCount > 1 ? 'LOVE' : 'MX'}
+                          className="min-h-[32px] w-full rounded-lg border border-white/[0.10] bg-white/[0.04] px-2.5 py-1.5 font-mono text-xs font-semibold tracking-widest text-ink placeholder:text-ink-secondary/60 focus:border-accent"
+                        />
+                      </div>
+                      <div
+                        className="flex rounded-lg bg-white/[0.04] p-0.5 ring-1 ring-white/[0.08]"
+                        role="group"
+                        aria-label="Forma de insignia"
+                      >
+                        {INITIALS_SHAPES.map((shape) => {
+                          const active = templateConfig.initialsShape === shape.id;
+                          return (
+                            <button
+                              key={shape.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() =>
+                                onTemplateConfigChange({
+                                  ...templateConfig,
+                                  initialsShape: shape.id,
+                                })
+                              }
+                              className={`min-h-[28px] rounded-md px-2.5 py-1 text-[11px] transition-colors cursor-pointer ${
+                                active
+                                  ? 'cf-glass-pill-active font-semibold text-ink'
+                                  : 'font-medium text-ink-secondary hover:text-ink'
+                              }`}
+                            >
+                              {shape.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ) : null}
+                );
+              })() : null}
 
               <div className="space-y-3 border-t border-white/[0.07] pt-3">
                 <SliderField
@@ -620,11 +694,10 @@ export const Sidebar = memo(function Sidebar({
                 <input
                   ref={meshInputRef}
                   type="file"
-                  accept=".stl,.glb,.gltf"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (file) onUploadMeshFile(file);
+                    if (file) handleSelectMeshFile(file);
                     e.target.value = '';
                   }}
                 />
@@ -654,7 +727,10 @@ export const Sidebar = memo(function Sidebar({
                   </button>
                   <button
                     type="button"
-                    onClick={onUseSampleMesh}
+                    onClick={() => {
+                      setMeshFileError(null);
+                      onUseSampleMesh();
+                    }}
                     className="inline-flex h-8 min-h-[32px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.10] bg-white/[0.04] px-3 text-[11px] font-medium text-ink transition-colors hover:bg-white/[0.09] cursor-pointer"
                   >
                     <Sparkles className="h-3 w-3 text-accent" aria-hidden="true" />
@@ -672,6 +748,16 @@ export const Sidebar = memo(function Sidebar({
                   </div>
                 ) : null}
               </div>
+
+              {meshFileError ? (
+                <p
+                  role="alert"
+                  className="flex items-start gap-1.5 text-[11px] leading-snug text-rose-300"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{meshFileError}</span>
+                </p>
+              ) : null}
 
               {meshSummary && meshSummary.triangleCount > 80_000 ? (
                 <p className="flex items-center gap-1.5 text-[11px] leading-snug text-accent">
@@ -801,6 +887,43 @@ export const Sidebar = memo(function Sidebar({
                   ) : null}
                 </div>
               ) : null}
+
+              {/* Aplanado de base en Z=0 y techo interior sin soportes */}
+              <div className="space-y-3 border-t border-white/[0.07] pt-3">
+                <SliderField
+                  label="Aplanar base (Z=0)"
+                  min={0}
+                  max={3.0}
+                  step={0.1}
+                  value={meshConfig.flatBottomTrimMm}
+                  valueDisplay={`${meshConfig.flatBottomTrimMm.toFixed(1)} mm`}
+                  onDragStart={onMeshSliderStart}
+                  onCommit={onMeshSliderCommit}
+                  onChange={(val) =>
+                    onMeshConfigChange({
+                      ...meshConfig,
+                      flatBottomTrimMm: val,
+                    })
+                  }
+                  testId="flat-bottom-trim-slider"
+                  compact
+                />
+
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-ink">Techo anti-soportes 45°</span>
+                  <ToggleSwitch
+                    checked={meshConfig.selfSupportingRoof}
+                    onChange={(checked) =>
+                      onMeshConfigCommitImmediate({
+                        ...meshConfig,
+                        selfSupportingRoof: checked,
+                      })
+                    }
+                    ariaLabel="Activar techo interior progresivo a 45 grados sin soportes"
+                    testId="toggle-self-supporting-roof"
+                  />
+                </div>
+              </div>
 
               {/* Auto-ajustar + escala manual */}
               <div className="space-y-3 border-t border-white/[0.07] pt-3">
@@ -1251,6 +1374,82 @@ export const Sidebar = memo(function Sidebar({
                 />
               </div>
             </>
+          )}
+        </AccordionSection>
+
+        {/* 3b. Imán Neodimio (Base) */}
+        <AccordionSection
+          title="Imán Neodimio (Base)"
+          open={openSections.magnet}
+          onToggle={toggleMagnet}
+          testId="accordion-magnet"
+          headerAction={
+            <ToggleSwitch
+              checked={magnet.enabled}
+              onChange={(enabled) => {
+                onMagnetChange({ ...magnet, enabled });
+                if (enabled) {
+                  setOpenSections((prev) => ({ ...prev, magnet: true }));
+                }
+              }}
+              ariaLabel="Activar o desactivar bolsillo para imán de neodimio"
+              testId="toggle-magnet-enabled"
+            />
+          }
+        >
+          {!magnet.enabled ? (
+            <p className="text-[11px] leading-relaxed text-ink-secondary">
+              Bolsillo inferior desactivado. Enciende el interruptor para alojar un imán en Z=0.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              <div
+                className="grid grid-cols-2 gap-1.5"
+                role="group"
+                aria-label="Tamaño de imán de neodimio"
+              >
+                {MAGNET_PRESETS.map((preset) => {
+                  const active =
+                    Math.abs(magnet.diameterMm - preset.diameterMm) < 0.05 &&
+                    Math.abs(magnet.depthMm - preset.depthMm) < 0.05;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`magnet-preset-${preset.id}`}
+                      aria-pressed={active}
+                      onClick={() =>
+                        onMagnetChange({
+                          ...magnet,
+                          diameterMm: preset.diameterMm,
+                          depthMm: preset.depthMm,
+                        })
+                      }
+                      className={`min-h-[30px] rounded-lg px-2 py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-accent font-semibold text-accent-ink shadow-sm'
+                          : 'bg-white/[0.03] font-medium text-ink-secondary ring-1 ring-white/[0.08] hover:bg-white/[0.07] hover:text-ink'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px] text-ink-secondary tabular-nums">
+                <span>
+                  Ø {magnet.diameterMm.toFixed(0)}×{magnet.depthMm.toFixed(0)} mm
+                </span>
+                <span>+{magnet.clearanceMm.toFixed(2)} mm holgura</span>
+              </div>
+
+              {mode === 'template' && templateConfig.switchCount > 1 ? (
+                <p className="text-[11px] leading-snug text-accent">
+                  2 imanes en Multi-Switch
+                </p>
+              ) : null}
+            </div>
           )}
         </AccordionSection>
 

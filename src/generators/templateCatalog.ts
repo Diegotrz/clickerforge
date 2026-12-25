@@ -115,16 +115,17 @@ export const TEMPLATE_CATALOG: TemplateMeta[] = [
 /** Caracteres que la fuente vectorial sabe dibujar en relieve. */
 export const INITIALS_CHARSET = 'ABCDEFGHIJKLMNÑOPQRSTUVWXYZ0123456789&?-+.!';
 
-/** Hasta 3 caracteres imprimibles: quita tildes (Á → A), conserva la Ñ y descarta el resto. */
-export function filterInitials(rawText: string): string {
+/** Hasta `maxLength` caracteres imprimibles (3 por defecto; hasta 4 en Multi-Switch): quita tildes (Á → A), conserva la Ñ y descarta el resto. */
+export function filterInitials(rawText: string, maxLength = 3): string {
+  const limit = Math.max(1, Math.min(4, Math.round(maxLength || 3)));
   return Array.from((rawText ?? '').normalize('NFC').toUpperCase())
     .map((ch) => (ch === 'Ñ' ? ch : ch.normalize('NFD')[0]))
     .filter((ch) => INITIALS_CHARSET.includes(ch))
-    .slice(0, 3)
+    .slice(0, limit)
     .join('');
 }
 
 /** Texto que se imprime de verdad: un campo vacío o sin nada imprimible cae a "CF". */
-export function sanitizeInitials(rawText: string): string {
-  return filterInitials(rawText) || 'CF';
+export function sanitizeInitials(rawText: string, maxLength = 3): string {
+  return filterInitials(rawText, maxLength) || 'CF';
 }

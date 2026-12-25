@@ -1,11 +1,17 @@
+import JSZip from 'jszip';
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_BATCH_PLATE,
   DEFAULT_KEYRING,
+  DEFAULT_MAGNET,
   DEFAULT_TOLERANCES,
+  computeSwitchPositionsX,
   type ClickerBuildResult,
   type ColorLayerSpec,
 } from '../types/clicker';
+import { CLEAN_MESH, checkIntegrity, measureAssembly } from '../test/clickerAudit';
+import { buildBatchPlateGeometry, computeBatchPlateLayout } from './batchPlate';
 import {
   computeMeshVolumeMm3,
   csgIntersect,
@@ -17,10 +23,12 @@ import {
   removeFloatingIslands,
   validateGeometry,
 } from './csgOps';
+import { SolidProbe } from './meshAudit';
 import {
   BASE_FLOOR_THICKNESS_MM,
   CAP_ROOF_THICKNESS_MM,
   HIDDEN_BASE_FLOOR_MM,
+  applyMagnetPocketToBase,
   attachCrownKeyringIfNeeded,
   buildMxBaseFromOuterSolid,
   buildMxCapFromOuterSolid,
@@ -42,6 +50,7 @@ import {
 } from './mxGeometry';
 import {
   estimatePrintMetrics,
+  exportBatchPartSTL,
   exportClickerZipPack,
   exportGeometryToBinarySTL,
   generateOrcaSlicerInstructions,
@@ -487,5 +496,284 @@ describe('stlExporter', () => {
     outerCap.dispose();
     baseGeometry.dispose();
     capGeometry.dispose();
+  });
+
+  it('exporta lote K1 Max ×4 con STL individuales y resumen en instrucciones_orcaslicer.txt', async () => {
+    const baseShape = createRoundedRectShape(24, 24, 4);
+    const outerBase = extrudeShapeZ(baseShape, getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const outerCap = extrudeShapeZ(baseShape, getCapBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const baseGeometry = buildMxBaseFromOuterSolid(outerBase, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const capGeometry = buildMxCapFromOuterSolid(outerCap, DEFAULT_TOLERANCES);
+
+    const buildResult: ClickerBuildResult = {
+      baseGeometry,
+      capGeometry,
+      colorLayers: [],
+      estimatedVolumeCm3: 5,
+      estimatedGramsPLA: 3,
+      warnings: [],
+    };
+
+    const batch4 = { ...DEFAULT_BATCH_PLATE, copies: 4 as const };
+    const zipBlob = await exportClickerZipPack('Lote Prueba', buildResult, DEFAULT_TOLERANCES, batch4);
+    const pack = await JSZip.loadAsync(await zipBlob.arrayBuffer());
+    expect(Object.keys(pack.files).sort()).toEqual([
+      'base.stl',
+      'instrucciones_orcaslicer.txt',
+      'lote_bases_x4.stl',
+      'lote_placa_k1_x4.stl',
+      'lote_tapas_x4.stl',
+      'tapa.stl',
+    ]);
+    const instructions = await pack.file('instrucciones_orcaslicer.txt')!.async('string');
+    expect(instructions).toContain('LOTE DE IMPRESIÓN K1 MAX');
+    expect(instructions).toContain('×4');
+
+    const batchSingle = await exportClickerZipPack('Lote 1', buildResult, DEFAULT_TOLERANCES, {
+      ...DEFAULT_BATCH_PLATE,
+      copies: 1,
+    });
+    const singlePack = await JSZip.loadAsync(await batchSingle.arrayBuffer());
+    expect(Object.keys(singlePack.files).sort()).toEqual([
+      'base.stl',
+      'instrucciones_orcaslicer.txt',
+      'tapa.stl',
+    ]);
+
+    const part = exportBatchPartSTL(baseGeometry, capGeometry, batch4, 'caps');
+    expect(part.fitsBed).toBe(true);
+    expect(part.warnings).toEqual([]);
+    expect(part.buffer.byteLength).toBeGreaterThan(84);
+
+    outerBase.dispose();
+    outerCap.dispose();
+    baseGeometry.dispose();
+    capGeometry.dispose();
+  });
+});
+
+describe('techo auto-portante 45°', () => {
+  it('tapa con techo 45° vs plano: cerrada, minZ=0, recorrido > 4.0 mm y perfil inclinado distinto', () => {
+    const outerBase = extrudeShapeZ(createRoundedRectShape(24, 24, 4), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const baseGeometry = buildMxBaseFromOuterSolid(outerBase, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const outerCap = extrudeShapeZ(createRoundedRectShape(24, 24, 4), getCapBaseHeightMm(DEFAULT_TOLERANCES), 0);
+
+    const slopedCap = buildMxCapFromOuterSolid(outerCap, DEFAULT_TOLERANCES, { selfSupportingRoof: true });
+    const flatCap = buildMxCapFromOuterSolid(outerCap, DEFAULT_TOLERANCES, { selfSupportingRoof: false });
+
+    expect(checkIntegrity(slopedCap)).toEqual(CLEAN_MESH);
+    expect(checkIntegrity(flatCap)).toEqual(CLEAN_MESH);
+
+    const slopedReport = measureAssembly({ baseGeometry, capGeometry: slopedCap }, DEFAULT_TOLERANCES);
+    const flatReport = measureAssembly({ baseGeometry, capGeometry: flatCap }, DEFAULT_TOLERANCES);
+    expect(slopedReport.travelVsHousingMm).toBeGreaterThan(4.0);
+    expect(flatReport.travelVsHousingMm).toBeGreaterThan(4.0);
+
+    // El perfil del techo inclinado sube continuamente hacia el centro (de 3.6 a 6.4 mm), mientras el plano es constante (5.8 mm)
+    const slopedProbe = new SolidProbe(slopedCap);
+    const flatProbe = new SolidProbe(flatCap);
+    const slopedOuterRoof = slopedProbe.column(5.5, 0)[0]?.[0] ?? NaN;
+    const slopedInnerRoof = slopedProbe.column(3.8, 0)[0]?.[0] ?? NaN;
+    const flatOuterRoof = flatProbe.column(5.5, 0)[0]?.[0] ?? NaN;
+    const flatInnerRoof = flatProbe.column(3.8, 0)[0]?.[0] ?? NaN;
+
+    expect(slopedInnerRoof).toBeGreaterThan(slopedOuterRoof + 1.2);
+    expect(Math.abs(flatInnerRoof - flatOuterRoof)).toBeLessThan(0.05);
+    expect(slopedInnerRoof).toBeGreaterThan(flatInnerRoof);
+
+    // También en tapa de figura (bolsillo de 5.0 mm)
+    const figOuter = extrudeShapeZ(createRoundedRectShape(24, 24, 4), 12, 0);
+    const figSloped = buildMxFigureCapFromOuterSolid(figOuter, DEFAULT_TOLERANCES, { selfSupportingRoof: true });
+    const figFlat = buildMxFigureCapFromOuterSolid(figOuter, DEFAULT_TOLERANCES, { selfSupportingRoof: false });
+    expect(checkIntegrity(figSloped)).toEqual(CLEAN_MESH);
+    expect(checkIntegrity(figFlat)).toEqual(CLEAN_MESH);
+    expect(computeMeshVolumeMm3(figSloped)).not.toBeCloseTo(computeMeshVolumeMm3(figFlat), 0);
+
+    outerBase.dispose();
+    baseGeometry.dispose();
+    outerCap.dispose();
+    slopedCap.dispose();
+    flatCap.dispose();
+    figOuter.dispose();
+    figSloped.dispose();
+    figFlat.dispose();
+  });
+});
+
+describe('bolsillo de imán de neodimio y bases Multi-Switch', () => {
+  it('es no-op cuando magnet.enabled es false', () => {
+    const outerBase = extrudeShapeZ(createRoundedRectShape(24, 24, 4), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const base = buildMxBaseFromOuterSolid(outerBase, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const res = applyMagnetPocketToBase(base, DEFAULT_TOLERANCES, DEFAULT_MAGNET);
+    expect(res.geometry).toBe(base);
+    expect(res.warnings).toEqual([]);
+    outerBase.dispose();
+    base.dispose();
+  });
+
+  it.each([
+    [6, 2],
+    [8, 2],
+  ] as const)('imán %i×%i mm en base alta (pared >= 0.8 mm): sin advertencia y volumen exacto π r² h', (diameterMm, depthMm) => {
+    const magnet = { enabled: true, diameterMm, depthMm, clearanceMm: 0.25 };
+    const tallH = getBaseHeightMm(DEFAULT_TOLERANCES) + 3.4; // pinFloorZ = 5.0 mm -> 2.8 mm restantes
+    const outerBase = extrudeShapeZ(createRoundedRectShape(24, 24, 4), tallH, 0);
+    const baseNoMagnet = buildMxBaseFromOuterSolid(outerBase, DEFAULT_TOLERANCES, {
+      ...DEFAULT_KEYRING,
+      enabled: false,
+    });
+    const warnings: string[] = [];
+    const baseWithMagnet = buildMxBaseFromOuterSolid(
+      outerBase,
+      DEFAULT_TOLERANCES,
+      { ...DEFAULT_KEYRING, enabled: false },
+      { magnet, onWarnings: (w) => warnings.push(...w) },
+    );
+
+    expect(warnings).toEqual([]);
+    expect(checkIntegrity(baseWithMagnet)).toEqual(CLEAN_MESH);
+
+    const r = (diameterMm + magnet.clearanceMm) / 2;
+    const h = depthMm + 0.2;
+    const expectedVol = Math.PI * r * r * h;
+    const removed = computeMeshVolumeMm3(baseNoMagnet) - computeMeshVolumeMm3(baseWithMagnet);
+    expect(removed).toBeCloseTo(expectedVol, -1); // tolera discretización del cilindro de 36 segmentos
+    expect(Math.abs(removed - expectedVol) / expectedVol).toBeLessThan(0.02);
+
+    outerBase.dispose();
+    baseNoMagnet.dispose();
+    baseWithMagnet.dispose();
+  });
+
+  it('base compacta 24×24 con imán 6×2 emite advertencia por pared < 0.8 mm y base amplia 32×32 lo desplaza sin advertencia', () => {
+    const magnet = { enabled: true, diameterMm: 6, depthMm: 2, clearanceMm: 0.25 };
+    const r = (6 + 0.25) / 2;
+    const h = 2.2;
+    const expectedVol = Math.PI * r * r * h;
+
+    // 24×24: no cabe fuera de la cámara de pines -> cae al centro con advertencia
+    const compactOuter = extrudeShapeZ(createRoundedRectShape(24, 24, 4), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const compactWarnings: string[] = [];
+    const compactBase = buildMxBaseFromOuterSolid(
+      compactOuter,
+      DEFAULT_TOLERANCES,
+      { ...DEFAULT_KEYRING, enabled: false },
+      { magnet, onWarnings: (w) => compactWarnings.push(...w) },
+    );
+    expect(checkIntegrity(compactBase)).toEqual(CLEAN_MESH);
+    expect(compactWarnings.length).toBeGreaterThan(0);
+    expect(compactWarnings[0]).toContain('imán');
+
+    // 32×32: cabe desplazado en -Y fuera de la cámara de pines -> sin advertencia y volumen exacto
+    const wideOuter = extrudeShapeZ(createRoundedRectShape(32, 32, 4), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const wideNoMagnet = buildMxBaseFromOuterSolid(wideOuter, DEFAULT_TOLERANCES, {
+      ...DEFAULT_KEYRING,
+      enabled: false,
+    });
+    const wideWarnings: string[] = [];
+    const wideBase = buildMxBaseFromOuterSolid(
+      wideOuter,
+      DEFAULT_TOLERANCES,
+      { ...DEFAULT_KEYRING, enabled: false },
+      { magnet, onWarnings: (w) => wideWarnings.push(...w) },
+    );
+    expect(wideWarnings).toEqual([]);
+    expect(checkIntegrity(wideBase)).toEqual(CLEAN_MESH);
+    const removed = computeMeshVolumeMm3(wideNoMagnet) - computeMeshVolumeMm3(wideBase);
+    expect(Math.abs(removed - expectedVol) / expectedVol).toBeLessThan(0.02);
+
+    compactOuter.dispose();
+    compactBase.dispose();
+    wideOuter.dispose();
+    wideNoMagnet.dispose();
+    wideBase.dispose();
+  });
+
+  it('base Multi-Switch 2×1 coloca 2 imanes simétricos cerrada y apoyada en Z = 0', () => {
+    const positions = computeSwitchPositionsX(2);
+    expect(positions).toEqual([-9.525, 9.525]);
+    const magnet6 = { enabled: true, diameterMm: 6, depthMm: 2, clearanceMm: 0.25 };
+    const magnet8 = { enabled: true, diameterMm: 8, depthMm: 2, clearanceMm: 0.25 };
+    const r6 = (6 + 0.25) / 2;
+    const h = 2.2;
+
+    // Base estándar 2×1 (42.05 × 23 × 12.6): 2 imanes bajo switches exteriores con advertencia
+    const baseOuter = extrudeShapeZ(createRoundedRectShape(42.05, 23, 4.5), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const warnings: string[] = [];
+    const baseMulti = buildMxBaseFromOuterSolid(
+      baseOuter,
+      DEFAULT_TOLERANCES,
+      DEFAULT_KEYRING,
+      { magnet: magnet6, switchPositionsX: positions, onWarnings: (w) => warnings.push(...w) },
+    );
+    expect(checkIntegrity(baseMulti)).toEqual(CLEAN_MESH);
+    expect(warnings.length).toBeGreaterThan(0);
+
+    // Base Multi-Switch ancha (56 × 26 × 12.6): 2 imanes en márgenes laterales sin advertencia y volumen 2 * π r² h
+    const wideOuter = extrudeShapeZ(createRoundedRectShape(56, 26, 4.5), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const wideNoMagnet = buildMxBaseFromOuterSolid(wideOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING, {
+      switchPositionsX: positions,
+    });
+    const wideWarnings: string[] = [];
+    const wideMulti6 = buildMxBaseFromOuterSolid(wideOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING, {
+      magnet: magnet6,
+      switchPositionsX: positions,
+      onWarnings: (w) => wideWarnings.push(...w),
+    });
+    expect(wideWarnings).toEqual([]);
+    expect(checkIntegrity(wideMulti6)).toEqual(CLEAN_MESH);
+    const removed6 = computeMeshVolumeMm3(wideNoMagnet) - computeMeshVolumeMm3(wideMulti6);
+    expect(Math.abs(removed6 - 2 * Math.PI * r6 * r6 * h) / (2 * Math.PI * r6 * r6 * h)).toBeLessThan(0.02);
+
+    const wideMulti8 = buildMxBaseFromOuterSolid(wideOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING, {
+      magnet: magnet8,
+      switchPositionsX: positions,
+    });
+    expect(checkIntegrity(wideMulti8)).toEqual(CLEAN_MESH);
+
+    baseOuter.dispose();
+    baseMulti.dispose();
+    wideOuter.dispose();
+    wideNoMagnet.dispose();
+    wideMulti6.dispose();
+    wideMulti8.dispose();
+  });
+});
+
+describe('batchPlate K1 Max', () => {
+  it('organiza ×4 y ×9 dentro de 300×300 mm en Z = 0 y avisa cuando excede la cama', () => {
+    const baseOuter = extrudeShapeZ(createRoundedRectShape(26, 26, 4), getBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const capOuter = extrudeShapeZ(createRoundedRectShape(24, 24, 4), getCapBaseHeightMm(DEFAULT_TOLERANCES), 0);
+    const baseGeo = buildMxBaseFromOuterSolid(baseOuter, DEFAULT_TOLERANCES, DEFAULT_KEYRING);
+    const capGeo = buildMxCapFromOuterSolid(capOuter, DEFAULT_TOLERANCES);
+
+    for (const copies of [4, 9] as const) {
+      const cfg = { ...DEFAULT_BATCH_PLATE, copies };
+      const layout = computeBatchPlateLayout(baseGeo, capGeo, cfg, 'pairs');
+      expect(layout.slots).toHaveLength(copies);
+      expect(layout.fitsBed).toBe(true);
+      expect(layout.warnings).toEqual([]);
+      expect(layout.totalWidthMm).toBeLessThanOrEqual(300);
+      expect(layout.totalDepthMm).toBeLessThanOrEqual(300);
+
+      const built = buildBatchPlateGeometry(baseGeo, capGeo, cfg, 'pairs');
+      expect(built.fitsBed).toBe(true);
+      const bounds = getBounds(built.geometry);
+      expect(bounds.min.z).toBeCloseTo(0, 3);
+      expect(bounds.size.x).toBeCloseTo(layout.totalWidthMm, 1);
+      expect(bounds.size.y).toBeCloseTo(layout.totalDepthMm, 1);
+      built.geometry.dispose();
+    }
+
+    // Caso sobredimensionado: cama pequeña de 100 mm con ×9
+    const oversized = computeBatchPlateLayout(baseGeo, capGeo, { copies: 9, spacingMm: 5, bedSizeMm: 100 }, 'pairs');
+    expect(oversized.fitsBed).toBe(false);
+    expect(oversized.warnings.length).toBeGreaterThan(0);
+    expect(oversized.warnings[0]).toContain('excede la cama');
+
+    baseOuter.dispose();
+    capOuter.dispose();
+    baseGeo.dispose();
+    capGeo.dispose();
   });
 });
