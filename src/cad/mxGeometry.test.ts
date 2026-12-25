@@ -21,6 +21,7 @@ import {
   mergeGeometriesClean,
   normalizeGeometryForCSG,
   removeFloatingIslands,
+  splitConnectedComponents,
   validateGeometry,
 } from './csgOps';
 import { SolidProbe } from './meshAudit';
@@ -160,6 +161,28 @@ describe('csgOps', () => {
     speck2.dispose();
     combined.dispose();
     cleaned.dispose();
+  });
+
+  it('splitConnectedComponents separa islas y las ordena de mayor a menor volumen', () => {
+    const medium = new THREE.BoxGeometry(8, 8, 8);
+    medium.translate(20, 0, 0);
+    const large = new THREE.BoxGeometry(12, 12, 12);
+    const small = new THREE.BoxGeometry(4, 4, 4);
+    small.translate(-20, 0, 0);
+
+    const combined = mergeGeometriesClean([small, large, medium]);
+    const parts = splitConnectedComponents(combined);
+
+    expect(parts).toHaveLength(3);
+    expect(computeMeshVolumeMm3(parts[0])).toBeCloseTo(1728, 0);
+    expect(computeMeshVolumeMm3(parts[1])).toBeCloseTo(512, 0);
+    expect(computeMeshVolumeMm3(parts[2])).toBeCloseTo(64, 0);
+
+    medium.dispose();
+    large.dispose();
+    small.dispose();
+    combined.dispose();
+    parts.forEach((p) => p.dispose());
   });
 });
 

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
 import type {
   ClickerBuildResult,
   KeyringConfig,
@@ -8,8 +9,8 @@ import type {
   SwitchTolerances,
 } from '../types/clicker';
 import { computeColorLayers, type ColorBand } from '../cad/colorLayers';
-import { csgUnion } from '../cad/csgOps';
-import { carveFlatFace, splitAndCarve, type Cavity } from '../cad/figureCarver';
+import { csgSubtract, csgUnion } from '../cad/csgOps';
+import { carveClosed, carveFlatFace, splitAndCarve, type Cavity } from '../cad/figureCarver';
 import { countSourceOpenEdges, getFigureSource, transformShell } from '../cad/figureSource';
 import { validateGeometry, geometryFromPositions, positionsOf } from '../cad/geometryOps';
 import { keepAttachedShells } from '../cad/islands';
@@ -38,6 +39,7 @@ import {
   measureKeyringAnchors,
   type KeyringAnchors,
 } from '../cad/mxGeometry';
+import { MX_TRAVEL_MM } from '../cad/mxSwitch';
 import { capSection, sliceShell } from '../cad/planeSlice';
 import { estimatePrintMetrics } from '../cad/printMetrics';
 import { buildMeshOrientationMatrix, computeMeshTransformSummary } from './meshFit';
@@ -50,6 +52,15 @@ const PLINTH_HEIGHT_MM = 2.2;
 const CAP_ONLY_SINK_MM = 0.6;
 /** Volumen suelto (mm³) a partir del cual merece la pena avisar de que se descartó. */
 const NOTICEABLE_LOOSE_MM3 = 5;
+/** Distancia máxima al plano de corte (mm) para reasignar un apéndice desconectado. */
+const PROTRUSION_CONTACT_TOL_MM = 0.4;
+/** Volumen mínimo (mm³ = 0.08 cm³) para conservar una cola, ala u oreja suelta tras el corte. */
+const PROTRUSION_MIN_VOLUME_MM3 = 80;
+/** Micro-solape en Z (mm) para sellar la costura watertight al fusionar un apéndice de vuelta. */
+const PROTRUSION_SEAL_OVERLAP_MM = 0.05;
+/** Holgura lateral mínima (mm) entre la cabeza móvil y un apéndice conservado en la base. */
+const PROTRUSION_CLEARANCE_MM = 0.4;
+const IDENTITY_MATRIX = new THREE.Matrix4();
 
 
 /** Base y tapa ya talladas, sin argolla: se reutilizan mientras no cambie nada que las afecte. */
@@ -59,6 +70,10 @@ interface CarvedFigure {
   cap: Part;
   baseCavity: Cavity;
   capCavity: Cavity;
+  /** Altura nominal del corte/labio superior de la base (sin contar colas que suban más). */
+  cutHeightMm: number;
+  /** Altura Z real de la placa de montaje del switch en la base. */
+  plateZMm: number;
   bands: ColorBand[];
   warnings: string[];
 }
@@ -77,6 +92,12 @@ function shiftZ(pos: Float32Array, dz: number): Float32Array {
   const out = pos.slice();
   for (let i = 2; i < out.length; i += 3) out[i] += dz;
   return out;
+}
+
+function minZ(pos: Float32Array): number {
+  let z = Infinity;
+  for (let i = 2; i < pos.length; i += 3) if (pos[i] < z) z = pos[i];
+  return Number.isFinite(z) ? z : 0;
 }
 
 function maxZ(pos: Float32Array): number {
@@ -102,6 +123,307 @@ function prism(width: number, depth: number, radius: number, height: number, bev
   );
 }
 
+function boxesOverlap(a: Shell, b: Shell, margin = 0): boolean {
+  for (let k = 0; k < 3; k++) {
+    if (a.min[k] - margin > b.max[k] || b.min[k] - margin > a.max[k]) return false;
+  }
+  return true;
+}
+
+function buildShellBvh(pos: Float32Array): MeshBVH {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const bvh = new MeshBVH(geo);
+  Object.assign(geo, { boundsTree: bvh });
+  return bvh;
+}
+
+function pickMainShell(shells: Shell[]): Shell {
+  const containsAxis = shells.filter(
+    (s) => s.min[0] <= 0 && s.max[0] >= 0 && s.min[1] <= 0 && s.max[1] >= 0,
+  );
+  const pool = containsAxis.length > 0 ? containsAxis : shells;
+  return pool.reduce((best, s) =>
+    Math.abs(s.volumeMm3) > Math.abs(best.volumeMm3) ? s : best,
+  );
+}
+
+function partitionAttachedShells(shells: Shell[]): {
+  main: Shell | null;
+  attached: Shell[];
+  orphans: Shell[];
+} {
+  if (shells.length === 0) return { main: null, attached: [], orphans: [] };
+  const main = pickMainShell(shells);
+  if (shells.length === 1) return { main, attached: [main], orphans: [] };
+
+  const attached: Shell[] = [main];
+  let pending = shells.filter((s) => s !== main);
+  const trees = new Map<Shell, MeshBVH>();
+  const treeOf = (s: Shell): MeshBVH => {
+    let t = trees.get(s);
+    if (!t) {
+      t = buildShellBvh(s.pos);
+      trees.set(s, t);
+    }
+    return t;
+  };
+
+  for (let i = 0; i < attached.length && pending.length > 0; i++) {
+    const anchor = attached[i];
+    pending = pending.filter((s) => {
+      if (!boxesOverlap(anchor, s)) return true;
+      if (!treeOf(anchor).intersectsGeometry(treeOf(s).geometry, IDENTITY_MATRIX)) return true;
+      attached.push(s);
+      return false;
+    });
+  }
+  return { main, attached, orphans: pending };
+}
+
+function buildExpandedCapGeo(mainCap: Shell, clearanceMm: number, dz: number): THREE.BufferGeometry {
+  const capW = mainCap.max[0] - mainCap.min[0];
+  const capD = mainCap.max[1] - mainCap.min[1];
+  const cx = (mainCap.min[0] + mainCap.max[0]) / 2;
+  const cy = (mainCap.min[1] + mainCap.max[1]) / 2;
+  const sx = (capW + clearanceMm * 2) / Math.max(1, capW);
+  const sy = (capD + clearanceMm * 2) / Math.max(1, capD);
+
+  const pos = mainCap.pos.slice();
+  for (let i = 0; i < pos.length; i += 3) {
+    pos[i] = cx + (pos[i] - cx) * sx;
+    pos[i + 1] = cy + (pos[i + 1] - cy) * sy;
+    pos[i + 2] += dz;
+  }
+  return geometryFromPositions(pos);
+}
+
+function findTouchingShellIndex(targetShells: Shell[], candidate: Shell): number {
+  const candidateBvh = buildShellBvh(candidate.pos);
+  for (let i = 0; i < targetShells.length; i++) {
+    const target = targetShells[i];
+    if (!boxesOverlap(target, candidate)) continue;
+    const targetBvh = buildShellBvh(target.pos);
+    if (targetBvh.intersectsGeometry(candidateBvh.geometry, IDENTITY_MATRIX)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function shellFromPositions(pos: Float32Array): Shell | null {
+  const rebuilt = splitShells(cleanMesh(pos));
+  if (rebuilt.length === 0) return null;
+  if (rebuilt.length === 1) return rebuilt[0];
+  return rebuilt.reduce((best, s) =>
+    Math.abs(s.volumeMm3) > Math.abs(best.volumeMm3) ? s : best,
+  );
+}
+
+function trimOrphanForCapClearance(
+  orphan: Shell,
+  mainCap: Shell,
+  targetBase: Shell,
+  switchStyle: Mesh3DConfig['switchStyle'],
+  clickGapMm: number,
+): Shell | null {
+  const overlapXY =
+    orphan.min[0] <= mainCap.max[0] + PROTRUSION_CLEARANCE_MM &&
+    orphan.max[0] >= mainCap.min[0] - PROTRUSION_CLEARANCE_MM &&
+    orphan.min[1] <= mainCap.max[1] + PROTRUSION_CLEARANCE_MM &&
+    orphan.max[1] >= mainCap.min[1] - PROTRUSION_CLEARANCE_MM;
+  if (!overlapXY) return orphan;
+
+  // Chequeamos la tapa en reposo, a mitad y al fondo del recorrido de 4.0 mm
+  const offsets = [0, -MX_TRAVEL_MM / 2, -MX_TRAVEL_MM];
+  if (switchStyle === 'hidden') {
+    const hiddenBottom = Math.min(0, clickGapMm - MX_TRAVEL_MM);
+    if (!offsets.includes(hiddenBottom)) offsets.push(hiddenBottom);
+  }
+
+  let currentGeo = geometryFromPositions(orphan.pos);
+  let orphanBvh = buildShellBvh(orphan.pos);
+  let passIndex = 0;
+
+  for (const dz of offsets) {
+    // Pequeño paso radial por pasada para evitar paredes verticales coplanares entre cortes sucesivos
+    const clearanceMm = PROTRUSION_CLEARANCE_MM + passIndex * 0.01;
+    const cutter = buildExpandedCapGeo(mainCap, clearanceMm, dz);
+    const cutterPos = positionsOf(cutter);
+    const cutterBvh = buildShellBvh(cutterPos);
+    const hits = orphanBvh.intersectsGeometry(cutterBvh.geometry, IDENTITY_MATRIX);
+    if (!hits) {
+      cutter.dispose();
+      continue;
+    }
+    const next = csgSubtract(currentGeo, cutter);
+    currentGeo.dispose();
+    cutter.dispose();
+    currentGeo = next;
+    passIndex++;
+    const nextPos = positionsOf(currentGeo);
+    if (nextPos.length < 9 * 4) {
+      currentGeo.dispose();
+      return null;
+    }
+    orphanBvh = buildShellBvh(nextPos);
+  }
+
+  if (passIndex === 0) {
+    currentGeo.dispose();
+    return orphan;
+  }
+
+  const remainingPos = takePositions(currentGeo);
+  const pieces = splitShells(cleanMesh(remainingPos)).filter(
+    (s) => Math.abs(s.volumeMm3) >= PROTRUSION_MIN_VOLUME_MM3,
+  );
+  const touchingPieces = pieces.filter(
+    (p) => findTouchingShellIndex([targetBase], p) >= 0,
+  );
+  if (touchingPieces.length === 0) return null;
+  if (touchingPieces.length === 1) return touchingPieces[0];
+  return shellFromPositions(concatPositions(touchingPieces.map((p) => p.pos)));
+}
+
+/**
+ * Reasigna apéndices cortados (colas, alas, mochilas, orejas colgantes) que quedan
+ * desconectados tras el corte horizontal en `cutZ`, fusionándolos de vuelta a la pieza
+ * con la que realmente se sostienen y descartando solo micro-escombros flotantes.
+ */
+function reassignCutProtrusions(
+  lower: Float32Array[],
+  upper: Float32Array[],
+  cutZ: number,
+  config: Mesh3DConfig,
+  capCavity: Cavity | null,
+  warnings: string[],
+): { lower: Float32Array[]; upper: Float32Array[]; reattachedToCap: boolean } {
+  if (lower.length === 0 || upper.length === 0) {
+    return { lower, upper, reattachedToCap: false };
+  }
+
+  const lowerShells = splitShells(cleanMesh(concatPositions(lower)));
+  const upperShells = splitShells(cleanMesh(concatPositions(upper)));
+  const lowerPart = partitionAttachedShells(lowerShells);
+  const upperPart = partitionAttachedShells(upperShells);
+
+  // Fast path: sin fragmentos desconectados -> 0 llamadas CSG (cero impacto en rendimiento)
+  if (lowerPart.orphans.length === 0 && upperPart.orphans.length === 0) {
+    return {
+      lower: lowerPart.attached.map((s) => s.pos),
+      upper: upperPart.attached.map((s) => s.pos),
+      reattachedToCap: false,
+    };
+  }
+
+  const attachedBase = [...lowerPart.attached];
+  const attachedCap = [...upperPart.attached];
+  const mainCapSnapshot = upperPart.main;
+  let discardedFloatingMm3 = 0;
+  let reattachedToCap = false;
+
+  // 1. Apéndices en la mitad superior (ej. cola/alas/mochila) -> fusionar a base si apoyan en cutZ
+  for (const orphan of upperPart.orphans) {
+    const vol = Math.abs(orphan.volumeMm3);
+    if (vol < PROTRUSION_MIN_VOLUME_MM3 || orphan.min[2] > cutZ + PROTRUSION_CONTACT_TOL_MM) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+    const shifted = shellFromPositions(shiftZ(orphan.pos, -PROTRUSION_SEAL_OVERLAP_MM));
+    if (!shifted) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+    const targetIdx = findTouchingShellIndex(attachedBase, shifted);
+    if (targetIdx < 0) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+
+    const cleared = mainCapSnapshot
+      ? trimOrphanForCapClearance(
+          shifted,
+          mainCapSnapshot,
+          attachedBase[targetIdx],
+          config.switchStyle,
+          config.clickGapMm,
+        )
+      : shifted;
+    if (!cleared) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+
+    const baseGeo = geometryFromPositions(attachedBase[targetIdx].pos);
+    const orphanGeo = geometryFromPositions(cleared.pos);
+    const fusedGeo = csgUnion(baseGeo, orphanGeo);
+    baseGeo.dispose();
+    orphanGeo.dispose();
+    const fusedShell = shellFromPositions(takePositions(fusedGeo));
+    if (fusedShell) {
+      attachedBase[targetIdx] = fusedShell;
+    } else {
+      attachedBase.push(cleared);
+    }
+  }
+
+  // 2. Apéndices colgantes en la mitad inferior (ej. orejas/flequillo) -> fusionar a tapa si tocan cutZ
+  for (const orphan of lowerPart.orphans) {
+    const vol = Math.abs(orphan.volumeMm3);
+    if (vol < PROTRUSION_MIN_VOLUME_MM3 || orphan.max[2] < cutZ - PROTRUSION_CONTACT_TOL_MM) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+    let shiftedPos = shiftZ(orphan.pos, PROTRUSION_SEAL_OVERLAP_MM);
+    const shifted = shellFromPositions(shiftedPos);
+    if (!shifted) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+    const targetIdx = findTouchingShellIndex(attachedCap, shifted);
+    if (targetIdx < 0) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+
+    if (capCavity) {
+      shiftedPos = carveClosed(shiftedPos, capCavity);
+    }
+    const carvedShell = shellFromPositions(shiftedPos);
+    if (!carvedShell || Math.abs(carvedShell.volumeMm3) < PROTRUSION_MIN_VOLUME_MM3) {
+      discardedFloatingMm3 += vol;
+      continue;
+    }
+
+    const capGeo = geometryFromPositions(attachedCap[targetIdx].pos);
+    const orphanGeo = geometryFromPositions(carvedShell.pos);
+    const fusedGeo = csgUnion(capGeo, orphanGeo);
+    capGeo.dispose();
+    orphanGeo.dispose();
+    const fusedShell = shellFromPositions(takePositions(fusedGeo));
+    if (fusedShell) {
+      attachedCap[targetIdx] = fusedShell;
+      reattachedToCap = true;
+    } else {
+      attachedCap.push(carvedShell);
+      reattachedToCap = true;
+    }
+  }
+
+  if (discardedFloatingMm3 > NOTICEABLE_LOOSE_MM3) {
+    warnings.push(
+      `Se descartaron fragmentos flotantes (${(discardedFloatingMm3 / 1000).toFixed(2)} cm³) que no tocan ni la base ni la tapa.`,
+    );
+  }
+
+  return {
+    lower: attachedBase.map((s) => s.pos),
+    upper: attachedCap.map((s) => s.pos),
+    reattachedToCap,
+  };
+}
+
 /** Une las partes, repara agujas y descarta lo que quedaría suelto al imprimir. */
 function finishPart(parts: Float32Array[], label: string, warnings: string[]): Part {
   const shells = splitShells(cleanMesh(concatPositions(parts)));
@@ -116,6 +438,18 @@ function finishPart(parts: Float32Array[], label: string, warnings: string[]): P
   const ids = concatPositions(kept.map((s) => s.ids));
   const normals = creasedNormals({ pos: positions, ids, vertexCount: shells[0]?.vertexCount ?? 0 });
   return { positions, normals, heightMm: maxZ(positions) };
+}
+
+function groundPart(part: Part): boolean {
+  const lowest = minZ(part.positions);
+  if (lowest >= -1e-4) return false;
+  const positions = shiftZ(part.positions, -lowest);
+  const welded = cleanMesh(positions);
+  const normals = creasedNormals(welded);
+  part.positions = welded.pos;
+  part.normals = normals;
+  part.heightMm = maxZ(part.positions);
+  return true;
 }
 
 function figurePocketDepth(config: Mesh3DConfig): number {
@@ -159,25 +493,34 @@ function carveSplitFigure(
     shells = trimShellsAtGround(shells);
   }
   const selfSupportingRoof = config.selfSupportingRoof ?? true;
+  const preserveProtrusions = config.preserveProtrusions ?? true;
   const minBaseHeight =
     config.switchStyle === 'hidden'
       ? getHiddenBaseHeightMm(tolerances, config.clickGapMm)
       : getBaseHeightMm(tolerances);
   const cutZ = summary.cutZMm;
+  const pocketDepth = figurePocketDepth(config);
 
   if (config.addReinforcementPedestal) {
     // La figura se monta sobre un núcleo recto que ya garantiza pared alrededor del switch
     const footprint = getMinimumFootprintMm(tolerances);
     const lift = Math.max(PLINTH_HEIGHT_MM - 0.3, minBaseHeight - cutZ);
     const baseTopZ = cutZ + lift;
-    const baseCavity = createBaseCavity(tolerances, baseTopZ, figurePocketDepth(config));
+    const baseCavity = createBaseCavity(tolerances, baseTopZ, pocketDepth);
     const capCavity = createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, 0, selfSupportingRoof);
-    const { lower, upper } = splitAndCarve(
+    let { lower, upper } = splitAndCarve(
       shells,
       cutZ,
-      createBaseCavity(tolerances, cutZ, figurePocketDepth(config)),
+      createBaseCavity(tolerances, cutZ, pocketDepth),
       null,
     );
+    let reattachedToCap = false;
+    if (preserveProtrusions) {
+      const reassigned = reassignCutProtrusions(lower, upper, cutZ, config, null, warnings);
+      lower = reassigned.lower;
+      upper = reassigned.upper;
+      reattachedToCap = reassigned.reattachedToCap;
+    }
 
     const plinthW = Math.max(footprint, summary.sectionWidthMm + 2);
     const plinthD = Math.max(footprint, summary.sectionDepthMm + 2);
@@ -198,11 +541,18 @@ function carveSplitFigure(
       ...upper.map((p) => shiftZ(p, padH - 0.15 - cutZ)),
     ];
     const capPart = finishPart(cap, 'tapa', warnings);
+    if (reattachedToCap && groundPart(capPart)) {
+      warnings.push(
+        'Un apéndice colgante se conservó en la tapa; puede requerir soportes de árbol "solo en la placa".',
+      );
+    }
     return {
       base: finishPart(base, 'base', warnings),
       cap: capPart,
       baseCavity,
       capCavity,
+      cutHeightMm: baseTopZ,
+      plateZMm: baseTopZ - pocketDepth,
       warnings,
       bands: [
         { label: 'Pedestal Tapa MX', colorHex: config.baseColorHex, slot: 'mesh-base', heightMm: Math.min(padH, capPart.heightMm) },
@@ -211,13 +561,16 @@ function carveSplitFigure(
     };
   }
 
-  const baseCavity = createBaseCavity(tolerances, cutZ, figurePocketDepth(config));
-  const { lower, upper } = splitAndCarve(
-    shells,
-    cutZ,
-    baseCavity,
-    createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, cutZ, selfSupportingRoof),
-  );
+  const baseCavity = createBaseCavity(tolerances, cutZ, pocketDepth);
+  const cutCapCavity = createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, cutZ, selfSupportingRoof);
+  let { lower, upper } = splitAndCarve(shells, cutZ, baseCavity, cutCapCavity);
+  let reattachedToCap = false;
+  if (preserveProtrusions) {
+    const reassigned = reassignCutProtrusions(lower, upper, cutZ, config, cutCapCavity, warnings);
+    lower = reassigned.lower;
+    upper = reassigned.upper;
+    reattachedToCap = reassigned.reattachedToCap;
+  }
 
   if (!summary.meetsSwitchRequirements) {
     const reasons: string[] = [];
@@ -243,11 +596,18 @@ function carveSplitFigure(
 
   const base = finishPart(lower, 'base', warnings);
   const cap = finishPart(upper.map((p) => shiftZ(p, -cutZ)), 'tapa', warnings);
+  if (reattachedToCap && groundPart(cap)) {
+    warnings.push(
+      'Un apéndice colgante se conservó en la tapa; puede requerir soportes de árbol "solo en la placa".',
+    );
+  }
   return {
     base,
     cap,
     baseCavity,
     capCavity: createCapCavity(tolerances, FIGURE_CAP_POCKET_DEPTH_MM, 0, selfSupportingRoof),
+    cutHeightMm: cutZ,
+    plateZMm: cutZ - pocketDepth,
     warnings,
     bands: [{ label: 'Tapa Figura 3D', colorHex: config.capColorHex, slot: 'mesh-cap', heightMm: cap.heightMm }],
   };
@@ -289,12 +649,15 @@ function carveCapOnlyFigure(
   const seat = new THREE.Matrix4().makeTranslation(0, 0, capBaseHeightMm - CAP_ONLY_SINK_MM);
   const figure = sourceShells.map((s) => transformShell(s, seat).pos);
   const cap = finishPart([capBody, ...figure], 'tapa', warnings);
+  const base = finishPart([baseSolid], 'base', warnings);
 
   return {
-    base: finishPart([baseSolid], 'base', warnings),
+    base,
     cap,
     baseCavity: createBaseCavity(tolerances, getBaseHeightMm(tolerances)),
     capCavity: createCapCavity(tolerances, undefined, 0, selfSupportingRoof),
+    cutHeightMm: base.heightMm,
+    plateZMm: base.heightMm,
     warnings,
     bands: [
       { label: 'Base de Tapa', colorHex: config.baseColorHex, slot: 'mesh-base', heightMm: capBaseHeightMm },
@@ -384,8 +747,9 @@ export function convertExternalMeshToClicker(
   const carved = carveFigure(sourceGeometry, config, tolerances);
 
   const { base } = carved;
-  base.anchors ??= measureKeyringAnchors(base.positions, getKeyringHeightMm(base.heightMm));
-  const lug = carveAddon(createKeyringGeometry(keyring, base.anchors, base.heightMm), carved.baseCavity);
+  const keyringBaseHeight = Math.min(base.heightMm, carved.cutHeightMm);
+  base.anchors ??= measureKeyringAnchors(base.positions, getKeyringHeightMm(keyringBaseHeight));
+  const lug = carveAddon(createKeyringGeometry(keyring, base.anchors, keyringBaseHeight), carved.baseCavity);
   let baseGeometry = assemble(base, lug);
   const magnetWarnings: string[] = [];
   if (magnet?.enabled) {
@@ -415,12 +779,16 @@ export function convertExternalMeshToClicker(
     ...validateGeometry(capGeometry).warnings,
   ];
   const metrics = estimatePrintMetrics(baseGeometry, capGeometry, infillFactor);
+  baseGeometry.computeBoundingBox();
+  const baseMaxZ = baseGeometry.boundingBox?.max.z ?? base.heightMm;
+  const plateDepthMm =
+    config.convertMode === 'split' ? Math.max(0, baseMaxZ - carved.plateZMm) : 0;
 
   return {
     baseGeometry,
     capGeometry,
     colorLayers: computeColorLayers(carved.bands, tolerances.layerHeightMm, 0),
-    plateDepthMm: config.convertMode === 'split' ? figurePocketDepth(config) : 0,
+    plateDepthMm,
     keyringAnchors: base.anchors,
     capBodyVertexCount: carved.cap.positions.length / 3,
     switchPositionsX: [0],

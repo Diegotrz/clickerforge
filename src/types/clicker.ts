@@ -223,6 +223,8 @@ export interface Mesh3DConfig {
   flatBottomTrimMm: number;
   /** Techo interior progresivo a 45° en el bolsillo de la tapa para imprimir sin soportes. */
   selfSupportingRoof: boolean;
+  /** Conserva colas, alas y apéndices completos reasignándolos entre base y tapa tras el corte. */
+  preserveProtrusions: boolean;
   rotateXDeg: number;
   rotateYDeg: number;
   rotateZDeg: number;

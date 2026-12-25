@@ -105,6 +105,7 @@ const INITIAL_MESH_CONFIG: Mesh3DConfig = {
   cutRatio: 0.48,
   flatBottomTrimMm: 0,
   selfSupportingRoof: true,
+  preserveProtrusions: true,
   rotateXDeg: 0,
   rotateYDeg: 0,
   rotateZDeg: 0,
@@ -139,6 +140,7 @@ const MESH_SHAPE_KEYS = [
   'cutRatio',
   'flatBottomTrimMm',
   'selfSupportingRoof',
+  'preserveProtrusions',
   'rotateXDeg',
   'rotateYDeg',
   'rotateZDeg',
@@ -1253,35 +1255,47 @@ export function App() {
         })}
       </div>
 
-      {/* Micro-etiquetas de 1 línea para toast / error / warning (libres de colisión con barra < xl) */}
+      {/* Avisos / toasts con salto de línea limpio en móvil (libres de colisión con barra < xl) */}
       {(toast || errorMessage || showWarnings) && (
-        <div className="pointer-events-none fixed top-[112px] left-1/2 z-40 flex max-w-[min(460px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5 xl:top-[72px]">
+        <div className="pointer-events-none fixed top-[112px] left-1/2 z-40 flex w-max max-w-[calc(100vw-24px)] sm:max-w-[min(460px,calc(100vw-24px))] -translate-x-1/2 flex-col items-center gap-1.5 xl:top-[72px]">
           {toast && (
             <div
-              className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-medium text-ink"
+              className="cf-glass-shell cf-pill-in pointer-events-auto flex w-max max-w-full items-start gap-2 rounded-2xl px-3 py-1.5 text-[11px] font-medium leading-snug text-ink"
               role="status"
               aria-live="polite"
             >
               {toast.tone === 'success' ? (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
               ) : (
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
               )}
-              <span className="truncate">{toast.text}</span>
+              <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
+                {toast.text}
+              </span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-secondary hover:bg-white/[0.08] hover:text-ink cursor-pointer"
+                aria-label="Cerrar notificación"
+              >
+                <X className="h-3 w-3" />
+              </button>
             </div>
           )}
 
           {errorMessage && (
             <div
               role="alert"
-              className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full border-rose-500/40 px-3 py-1 text-[11px] text-rose-200"
+              className="cf-glass-shell cf-pill-in pointer-events-auto flex w-max max-w-full items-start gap-2 rounded-2xl border-rose-500/40 px-3 py-1.5 text-[11px] leading-snug text-rose-200"
             >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
-              <span className="truncate">{errorMessage}</span>
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
+                {errorMessage}
+              </span>
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
-                className="rounded-full p-0.5 text-rose-200 hover:bg-white/[0.08] cursor-pointer"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-rose-200 hover:bg-white/[0.08] cursor-pointer"
                 aria-label="Cerrar error"
               >
                 <X className="h-3 w-3" />
@@ -1290,18 +1304,20 @@ export function App() {
           )}
 
           {showWarnings && buildResult && !errorMessage && !toast && (
-            <div className="cf-glass-shell cf-pill-in pointer-events-auto flex items-center gap-2 rounded-full px-3 py-1 text-[11px] text-ink">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">{buildResult.warnings[0]}</span>
+            <div className="cf-glass-shell cf-pill-in pointer-events-auto flex w-max max-w-full items-start gap-2 rounded-2xl px-3 py-1.5 text-[11px] leading-snug text-ink">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
+              <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
+                {buildResult.warnings[0]}
+              </span>
               {buildResult.warnings.length > 1 && (
-                <span className="shrink-0 font-mono text-[11px] text-ink-secondary">
+                <span className="mt-0.5 shrink-0 font-mono text-[11px] text-ink-secondary">
                   +{buildResult.warnings.length - 1}
                 </span>
               )}
               <button
                 type="button"
                 onClick={() => setDismissedWarningsKey(warningsKey)}
-                className="rounded-full p-0.5 text-ink-secondary hover:bg-white/[0.08] hover:text-ink cursor-pointer"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-ink-secondary hover:bg-white/[0.08] hover:text-ink cursor-pointer"
                 aria-label="Ocultar aviso"
               >
                 <X className="h-3 w-3" />

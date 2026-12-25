@@ -10,8 +10,16 @@ import {
   type SwitchCount,
   type TemplateConfig,
 } from '../types/clicker';
-import { mergeGeometriesClean, validateGeometry } from '../cad/csgOps';
+import {
+  computeMeshVolumeMm3,
+  csgUnion,
+  mergeGeometriesClean,
+  splitConnectedComponents,
+  validateGeometry,
+} from '../cad/csgOps';
+import { SolidProbe, measureFreeTravelMm } from '../cad/meshAudit';
 import { SWITCH_CHAMBER_EXTRA_MM, getBaseHeightMm, getHiddenBaseHeightMm } from '../cad/mxGeometry';
+import { CLEAN_MESH, checkIntegrity } from '../test/clickerAudit';
 import {
   TEMPLATE_CATALOG,
   buildTemplateClicker,
@@ -290,6 +298,7 @@ describe('meshConverter generator', () => {
     cutRatio: 0.48,
     flatBottomTrimMm: 0,
     selfSupportingRoof: true,
+    preserveProtrusions: true,
     rotateXDeg: 0,
     rotateYDeg: 0,
     rotateZDeg: 0,
@@ -489,5 +498,200 @@ describe('meshConverter generator', () => {
     trimmed.capGeometry.dispose();
     untrimmed.baseGeometry.dispose();
     untrimmed.capGeometry.dispose();
+  });
+
+  it('preserves full upward-rising rear tail in baseGeometry when preserveProtrusions is enabled (Pikachu-like figure)', () => {
+    // Cuerpo centrado en (0, 0) Z: 0..17, cabeza Z: 16..34 (radio 11.5 mm), cola conectada abajo y subiendo a Z = 27 mm
+    const body = new THREE.CylinderGeometry(11.5, 12, 18, 28);
+    body.rotateX(Math.PI / 2);
+    body.translate(0, 0, 9);
+
+    const head = new THREE.SphereGeometry(11.2, 28, 20);
+    head.translate(0, 0, 23);
+
+    const tailRoot = new THREE.BoxGeometry(10, 6, 6);
+    tailRoot.translate(12, 0, 11);
+
+    const tailShaft = new THREE.BoxGeometry(6.5, 6.5, 18);
+    tailShaft.translate(16.25, 0, 18);
+
+    const torsoAndHead = csgUnion(body, head);
+    const withRoot = csgUnion(torsoAndHead, tailRoot);
+    const pikachu = csgUnion(withRoot, tailShaft);
+    body.dispose();
+    head.dispose();
+    tailRoot.dispose();
+    tailShaft.dispose();
+    torsoAndHead.dispose();
+    withRoot.dispose();
+
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+    const cfgKeep: Mesh3DConfig = {
+      ...baseMeshConfig,
+      yUpToZUp: false,
+      autoScaleToSwitch: false,
+      targetSizeMm: 32,
+      cutRatio: 0.5,
+      preserveProtrusions: true,
+    };
+    const cfgDrop: Mesh3DConfig = {
+      ...cfgKeep,
+      preserveProtrusions: false,
+    };
+
+    const summary = computeMeshTransformSummary(pikachu, cfgKeep, DEFAULT_TOLERANCES);
+    const kept = convertExternalMeshToClicker(pikachu, cfgKeep, DEFAULT_TOLERANCES, noKeyring);
+    const dropped = convertExternalMeshToClicker(pikachu, cfgDrop, DEFAULT_TOLERANCES, noKeyring);
+    pikachu.dispose();
+
+    assertValidClickerResult(kept);
+    expect(checkIntegrity(kept.baseGeometry)).toEqual(CLEAN_MESH);
+    expect(checkIntegrity(kept.capGeometry)).toEqual(CLEAN_MESH);
+
+    kept.baseGeometry.computeBoundingBox();
+    dropped.baseGeometry.computeBoundingBox();
+
+    // La cola completa sube muy por encima de cutZ dentro de la base (no queda mocha)
+    expect(kept.baseGeometry.boundingBox!.max.z).toBeGreaterThan(summary.cutZMm + 6);
+    expect(dropped.baseGeometry.boundingBox!.max.z).toBeCloseTo(summary.cutZMm, 1);
+
+    // La tapa conserva 1 solo componente conexo (sin punta de cola flotante)
+    const capParts = splitConnectedComponents(kept.capGeometry);
+    expect(capParts).toHaveLength(1);
+    capParts.forEach((p) => p.dispose());
+
+    // Volumen total intacto (sin perder el bloque superior de la cola)
+    const keptVol = computeMeshVolumeMm3(kept.baseGeometry) + computeMeshVolumeMm3(kept.capGeometry);
+    const droppedVol = computeMeshVolumeMm3(dropped.baseGeometry) + computeMeshVolumeMm3(dropped.capGeometry);
+    expect(keptVol - droppedVol).toBeGreaterThan(300);
+
+    // Sin aviso falso de "fragmentos sueltos" cuando todo se reasigna
+    expect(kept.warnings.join(' ')).not.toContain('fragmentos sueltos');
+    expect(kept.warnings.join(' ')).not.toContain('fragmentos flotantes');
+
+    // plateDepthMm compensa la cola alta para que el switch MX siga sentado en el plano de corte
+    expect(kept.baseGeometry.boundingBox!.max.z - (kept.plateDepthMm ?? 0)).toBeLessThan(summary.cutZMm);
+
+    kept.baseGeometry.dispose();
+    kept.capGeometry.dispose();
+    dropped.baseGeometry.dispose();
+    dropped.capGeometry.dispose();
+  });
+
+  it('trims close tail for 0.4 mm XY clearance against descending cap without losing 4 mm travel', () => {
+    const body = new THREE.CylinderGeometry(11.5, 12, 18, 28);
+    body.rotateX(Math.PI / 2);
+    body.translate(0, 0, 9);
+
+    const head = new THREE.CylinderGeometry(11.0, 11.0, 17, 28);
+    head.rotateX(Math.PI / 2);
+    head.translate(0, 0, 25.5);
+
+    const tailRoot = new THREE.BoxGeometry(8, 6, 6);
+    tailRoot.translate(11, 0, 11);
+
+    // Muy pegada a la cabeza (solo 0.2 mm en X: 11.2 vs 11.0)
+    const closeTail = new THREE.BoxGeometry(6, 6, 17);
+    closeTail.translate(14.2, 0, 18.5);
+
+    const a = csgUnion(body, head);
+    const b = csgUnion(a, tailRoot);
+    const figure = csgUnion(b, closeTail);
+    body.dispose();
+    head.dispose();
+    tailRoot.dispose();
+    closeTail.dispose();
+    a.dispose();
+    b.dispose();
+
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+    const cfg: Mesh3DConfig = {
+      ...baseMeshConfig,
+      switchStyle: 'compact',
+      yUpToZUp: false,
+      autoScaleToSwitch: false,
+      targetSizeMm: 30,
+      cutRatio: 0.5,
+      preserveProtrusions: true,
+    };
+
+    const summary = computeMeshTransformSummary(figure, cfg, DEFAULT_TOLERANCES);
+    const res = convertExternalMeshToClicker(figure, cfg, DEFAULT_TOLERANCES, noKeyring);
+    figure.dispose();
+
+    assertValidClickerResult(res);
+    expect(checkIntegrity(res.baseGeometry)).toEqual(CLEAN_MESH);
+    expect(checkIntegrity(res.capGeometry)).toEqual(CLEAN_MESH);
+    res.baseGeometry.computeBoundingBox();
+    expect(res.baseGeometry.boundingBox!.max.z).toBeGreaterThan(summary.cutZMm + 4);
+
+    // Verificar recorrido libre de 4.0 mm de la tapa bajando sobre la base+cola
+    const baseProbe = new SolidProbe(res.baseGeometry);
+    const capProbe = new SolidProbe(res.capGeometry);
+    const travel = measureFreeTravelMm(capProbe, summary.cutZMm + 4.4, (x, y) => baseProbe.column(x, y), 18, 1.0);
+    expect(travel.travelMm).toBeGreaterThanOrEqual(4.0);
+
+    res.baseGeometry.dispose();
+    res.capGeometry.dispose();
+  });
+
+  it('reattaches hanging upper appendage below cutZ symmetrically onto capGeometry', () => {
+    const body = new THREE.CylinderGeometry(11.0, 11.5, 18, 28);
+    body.rotateX(Math.PI / 2);
+    body.translate(0, 0, 9);
+
+    const head = new THREE.SphereGeometry(11.0, 28, 20);
+    head.translate(0, 0, 24);
+
+    // Oreja/apéndice que nace de la cabeza arriba y cuelga por debajo de cutZ = 17 hasta Z = 11
+    const earArm = new THREE.BoxGeometry(8, 5, 5);
+    earArm.translate(12, 0, 24);
+
+    const hangingTip = new THREE.BoxGeometry(5.5, 5.5, 14);
+    hangingTip.translate(16.0, 0, 18);
+
+    const a = csgUnion(body, head);
+    const b = csgUnion(a, earArm);
+    const figure = csgUnion(b, hangingTip);
+    body.dispose();
+    head.dispose();
+    earArm.dispose();
+    hangingTip.dispose();
+    a.dispose();
+    b.dispose();
+
+    const noKeyring = { ...DEFAULT_KEYRING, enabled: false };
+    const cfgKeep: Mesh3DConfig = {
+      ...baseMeshConfig,
+      yUpToZUp: false,
+      autoScaleToSwitch: false,
+      targetSizeMm: 32,
+      cutRatio: 0.5,
+      preserveProtrusions: true,
+    };
+    const cfgDrop: Mesh3DConfig = {
+      ...cfgKeep,
+      preserveProtrusions: false,
+    };
+
+    const kept = convertExternalMeshToClicker(figure, cfgKeep, DEFAULT_TOLERANCES, noKeyring);
+    const dropped = convertExternalMeshToClicker(figure, cfgDrop, DEFAULT_TOLERANCES, noKeyring);
+    figure.dispose();
+
+    assertValidClickerResult(kept);
+    expect(checkIntegrity(kept.baseGeometry)).toEqual(CLEAN_MESH);
+    expect(checkIntegrity(kept.capGeometry)).toEqual(CLEAN_MESH);
+
+    kept.capGeometry.computeBoundingBox();
+    dropped.capGeometry.computeBoundingBox();
+
+    // La punta colgante quedó conservada en la tapa (aumenta su altura y volumen frente a descartarla)
+    expect(kept.capGeometry.boundingBox!.max.z).toBeGreaterThan(dropped.capGeometry.boundingBox!.max.z + 3);
+    expect(computeMeshVolumeMm3(kept.capGeometry)).toBeGreaterThan(computeMeshVolumeMm3(dropped.capGeometry) + 120);
+
+    kept.baseGeometry.dispose();
+    kept.capGeometry.dispose();
+    dropped.baseGeometry.dispose();
+    dropped.capGeometry.dispose();
   });
 });

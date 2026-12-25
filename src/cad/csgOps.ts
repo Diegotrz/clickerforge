@@ -8,9 +8,26 @@ import {
   positionsOf,
 } from './geometryOps';
 import { cleanSoup, sealTJunctions } from './meshClean';
+import { splitShells } from './meshShells';
 
 export * from './geometryOps';
 export { removeFloatingIslands } from './islands';
+
+/**
+ * Separa una geometría en sus componentes conexos por vértices cuantizados (TypedArrays),
+ * ordenados de mayor a menor volumen absoluto (y número de triángulos en caso de empate).
+ */
+export function splitConnectedComponents(geometry: THREE.BufferGeometry): THREE.BufferGeometry[] {
+  const pos = positionsOf(geometry);
+  if (pos.length < 9) return [];
+  const shells = splitShells(pos);
+  shells.sort((a, b) => {
+    const volDiff = Math.abs(b.volumeMm3) - Math.abs(a.volumeMm3);
+    if (Math.abs(volDiff) > 1e-6) return volDiff;
+    return b.pos.length - a.pos.length;
+  });
+  return shells.map((s) => geometryFromPositions(s.pos));
+}
 
 let sharedEvaluator: Evaluator | null = null;
 

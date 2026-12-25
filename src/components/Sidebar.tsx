@@ -923,6 +923,25 @@ export const Sidebar = memo(function Sidebar({
                     testId="toggle-self-supporting-roof"
                   />
                 </div>
+
+                {meshConfig.convertMode === 'split' ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-ink">
+                      Conservar colas / alas completas
+                    </span>
+                    <ToggleSwitch
+                      checked={meshConfig.preserveProtrusions}
+                      onChange={(checked) =>
+                        onMeshConfigCommitImmediate({
+                          ...meshConfig,
+                          preserveProtrusions: checked,
+                        })
+                      }
+                      ariaLabel="Conservar colas y alas completas"
+                      testId="toggle-preserve-protrusions"
+                    />
+                  </div>
+                ) : null}
               </div>
 
               {/* Auto-ajustar + escala manual */}

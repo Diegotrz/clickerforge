@@ -27,6 +27,7 @@ export const MESH_CONFIG: Mesh3DConfig = {
   cutRatio: 0.48,
   flatBottomTrimMm: 0,
   selfSupportingRoof: true,
+  preserveProtrusions: true,
   rotateXDeg: 0,
   rotateYDeg: 0,
   rotateZDeg: 0,
